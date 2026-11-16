@@ -785,7 +785,7 @@ check_updates() {
         if [ $ret -eq 0 ]; then xdg-open "$pkg"; fi
     else
         msg " $(gettext "No updates available.")\n" \
-        dialog-information "Idiomind $nver"
+        dialog-information "$(gettext "Information")"
     fi
 } >/dev/null 2>&1
 
@@ -1249,7 +1249,7 @@ stats_dlg() {
 
 colorize() {
     source "$DS/ifs/cmns.sh"
-    [ -r "$DS/ifs/consolidation.sh" ] && source "$DS/ifs/consolidation.sh"
+    [ -r "$DS/practice/consolidation.sh" ] && source "$DS/practice/consolidation.sh"
     f_lock 1 "$DT/co_lk"
     cleanups "${DC_tlt}/index"
     touch "${DM_tlt}"

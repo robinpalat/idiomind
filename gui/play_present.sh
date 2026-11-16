@@ -35,8 +35,11 @@ __GUI_PLAY_PRESENT_SH=1
 PP_BG="${PP_BG:-#0d0d12}"                         # fondo uniforme oscuro
 PP_FG_SOURCE="${PP_FG_SOURCE:-#9a9a9a}"           # SOURCE: atenuado
 PP_SOURCE_DELAY="${PP_SOURCE_DELAY:-2}"            # s tras TARGET en las palabras
-PP_FONT_TARGET_MAX="${PP_FONT_TARGET_MAX:-58}"     # tamaño máximo de TARGET
+PP_FONT_TARGET_MAX="${PP_FONT_TARGET_MAX:-58}"     # TARGET en la resolucion de referencia
 PP_FONT_SOURCE_RATIO="${PP_FONT_SOURCE_RATIO:-50}" # SOURCE como % de TARGET
+PP_FONT_REF_H="${PP_FONT_REF_H:-1080}"             # altura de referencia (px)
+PP_FONT_SCALE="${PP_FONT_SCALE:-100}"              # ajuste manual del escalado (%)
+PP_FONT_TARGET_CAP="${PP_FONT_TARGET_CAP:-116}"    # limite absoluto de TARGET
 PP_FC_TARGET="${PP_FC_TARGET:-Sans:bold}"         # fuente para medir TARGET
 PP_FC_SOURCE="${PP_FC_SOURCE:-Sans}"              # fuente para medir SOURCE
 PP_IMG_W_PCT="${PP_IMG_W_PCT:-40}"                # ancho máx. de imagen (% pantalla)
@@ -47,7 +50,7 @@ PP_MARGIN_PCT="${PP_MARGIN_PCT:-8}"               # margen lateral (% del ancho 
 PP_CANVAS_H_MIN="${PP_CANVAS_H_MIN:-200}"         # alto minimo del lienzo
 PP_CANVAS_VPAD="${PP_CANVAS_VPAD:-24}"            # relleno vertical alrededor del bloque
 PP_MAX_LINES="${PP_MAX_LINES:-3}"                 # objetivo de lineas para TARGET
-PP_FONT_MIN="${PP_FONT_MIN:-16}"                  # tamaño minimo de fuente
+PP_FONT_MIN="${PP_FONT_MIN:-16}"                  # límite absoluto inferior de fuente
 PP_GAP_TEXT_IMG="${PP_GAP_TEXT_IMG:-40}"          # separacion imagen-texto
 PP_IMG_MAX_W="${PP_IMG_MAX_W:-400}"              # ancho maximo de la caja de imagen
 PP_TEXT_MIN_W="${PP_TEXT_MIN_W:-600}"             # ancho minimo del bloque de texto
@@ -75,6 +78,8 @@ PP_SCREEN_H=1080
 PP_CANVAS_W=1920
 PP_N_LEAD=0
 PP_N_TRAIL=0
+PP_FONT_TARGET_EFF=58
+PP_FONT_SOURCE_EFF=29
 
 # Tema GTK privado: iguala el fondo del árbol vacío a PP_BG y evita el
 # destello que produce el FormFeed. Solo se aplica al proceso YAD.
@@ -100,6 +105,39 @@ pp_compute_spacers() {
     [ "$PP_N_TRAIL" -lt 0 ] && PP_N_TRAIL=0
 }
 
+# Escalado tipografico proporcional a la altura real de pantalla.
+# La altura de referencia conserva el tamaño historico de TARGET
+# (PP_FONT_TARGET_MAX). El factor se calcula en milesimas para que los
+# cambios entre resoluciones cercanas sean continuos (sin saltos por tramos).
+pp_compute_font_sizes() {
+    local ref_h="${PP_FONT_REF_H:-1080}"
+    local base="${PP_FONT_TARGET_MAX:-58}"
+    local cap="${PP_FONT_TARGET_CAP:-116}"
+    local manual="${PP_FONT_SCALE:-100}"
+    local fmin="${PP_FONT_MIN:-16}"
+    local h="${PP_SCREEN_H:-1080}"
+
+    case "$ref_h" in ''|*[!0-9]*|0) ref_h=1080 ;; esac
+    case "$h" in ''|*[!0-9]*|0) h=1080 ;; esac
+    case "$base" in ''|*[!0-9]*) base=58 ;; esac
+    case "$cap" in ''|*[!0-9]*) cap=116 ;; esac
+    case "$manual" in ''|*[!0-9]*) manual=100 ;; esac
+    case "$fmin" in ''|*[!0-9]*) fmin=16 ;; esac
+    [ "$cap" -lt "$fmin" ] && cap="$fmin"
+
+    local factor=$(( (h * 1000 + ref_h / 2) / ref_h ))
+    factor=$(( (factor * manual + 50) / 100 ))
+
+    local ft=$(( (base * factor + 500) / 1000 ))
+    [ "$ft" -lt "$fmin" ] && ft="$fmin"
+    [ "$ft" -gt "$cap" ] && ft="$cap"
+    [ "$ft" -lt 1 ] && ft=1
+
+    PP_FONT_TARGET_EFF="$ft"
+    PP_FONT_SOURCE_EFF=$(( ft * PP_FONT_SOURCE_RATIO / 100 ))
+    [ "$PP_FONT_SOURCE_EFF" -lt 1 ] && PP_FONT_SOURCE_EFF=1
+}
+
 pp_screen_size() {
     local g w h
     g="$(xdotool getdisplaygeometry 2>/dev/null)"
@@ -117,6 +155,7 @@ pp_screen_size() {
         [ "$PP_CANVAS_H" -lt "$PP_CANVAS_H_MIN" ] && PP_CANVAS_H="$PP_CANVAS_H_MIN"
     fi
     pp_compute_spacers
+    pp_compute_font_sizes
 }
 
 pp_xml_escape() {
@@ -187,28 +226,36 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
     # falta limpiar el modelo (ni filas de separacion) en cada actualizacion.
     local canvas_max=$PP_SCREEN_H
 
-    local ft=$PP_FONT_TARGET_MAX fs target_h=0 source_h=0 line_h=1 lines=1
+    pp_compute_font_sizes
+    local ft=$PP_FONT_TARGET_EFF fs spacer_pt=2 spacer_h=0
+    local target_h=0 source_h=0 line_h=1 lines=1
     local target_w=0 source_w=0 iter=0 nf _lw
     while [ "$iter" -lt 4 ]; do
         iter=$(( iter + 1 ))
         fs=$(( ft * PP_FONT_SOURCE_RATIO / 100 ))
         [ "$fs" -lt 1 ] && fs=1
+        # Interlinea pequena entre TARGET y SOURCE: linea invisible con una
+        # fuente menor, proporcional al tamano efectivo de SOURCE.
+        spacer_pt=$(( fs / 8 )); [ "$spacer_pt" -lt 2 ] && spacer_pt=2
+        [ "$spacer_pt" -gt 8 ] && spacer_pt=8
         read -r _lw line_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">Xg</span>")"
         [ "$line_h" -lt 1 ] && line_h=1
         read -r target_w target_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$tgt")</span>" "$text_maxw")"
-        read -r source_w source_h <<< "$(pp_pango_measure "<span font=\"Sans $fs\">$(pp_xml_escape "$src")</span>" "$text_maxw")"
+        read -r source_w source_h <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$src")</span>" "$text_maxw")"
+        read -r _lw spacer_h <<< "$(pp_pango_measure "<span font=\"Sans $spacer_pt\">&#160;</span>")"
+        [ "$spacer_h" -lt 0 ] && spacer_h=0
         lines=$(( (target_h + line_h - 1) / line_h ))
         [ "$lines" -lt 1 ] && lines=1
         if [ "$lines" -le "$PP_MAX_LINES" ] && \
-           [ $(( target_h + source_h + 2 * PP_CANVAS_VPAD )) -le "$canvas_max" ]; then
+           [ $(( target_h + source_h + spacer_h + 2 * PP_CANVAS_VPAD )) -le "$canvas_max" ]; then
             break
         fi
         [ "$ft" -le "$PP_FONT_MIN" ] && break
         nf=$(( ft * PP_MAX_LINES / lines ))
         # Si el conjunto no cabe en el lienzo, reducir tambien por altura.
         local max_text_h=$(( canvas_max - 2 * PP_CANVAS_VPAD ))
-        if [ $(( target_h + source_h )) -gt "$max_text_h" ]; then
-            local nf2=$(( ft * max_text_h / (target_h + source_h) ))
+        if [ $(( target_h + source_h + spacer_h )) -gt "$max_text_h" ]; then
+            local nf2=$(( ft * max_text_h / (target_h + source_h + spacer_h) ))
             [ "$nf2" -lt "$nf" ] && nf=$nf2
         fi
         [ "$nf" -lt "$PP_FONT_MIN" ] && nf=$PP_FONT_MIN
@@ -219,7 +266,8 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
     # Render final del bloque combinado (Pango envuelve en text_maxw).
     local markup
     markup="<span font=\"Sans Bold $ft\" color=\"$color\">$(pp_xml_escape "$tgt")</span>"
-    markup+="&#10;<span font=\"Sans $fs\" color=\"$src_color\">$(pp_xml_escape "$src")</span>"
+    markup+="&#10;<span font=\"Sans $spacer_pt\">&#160;</span>"
+    markup+="&#10;<span font=\"Sans $fs\" color=\"$src_color\" font_style=\"italic\">$(pp_xml_escape "$src")</span>"
     convert -size ${text_maxw}x -background none pango:"$markup" "$PP_DIR/bloque.png" 2>/dev/null
     # Bounding box real del texto dentro del bloque (WxH+X+Y), sin escribir recorte.
     local bbox block_w=1 block_h=1 bbox_x=0 bbox_y=0

@@ -43,6 +43,7 @@ if [ ! -d "$HOME/.idiomind" ] || [ ! -f "$HOME/.config/idiomind/config" ]; then
     /usr/share/idiomind/ifs/1u.sh & exit 1
 fi
 
+
 # Carga la configuración persistente y establece las variables de entorno
 # utilizadas por el resto del proceso.
 source /usr/share/idiomind/default/c.conf
