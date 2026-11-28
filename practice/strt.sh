@@ -74,25 +74,166 @@ practice_c_filter_tmp() {
         done < "${list_data}"
         if has_mp3 "$_trgt" "$_cdid"; then
             echo "$_trgt" >> "$_keep"
-        else
+        elif [ "${3:-}" != "count" ]; then
             echo "$_trgt" >> "${dir_practice}/c.no_audio"
         fi
     done < "$list"
     mv -f "$_keep" "$out"
 }
 
-# stats for icons
-function stats() {
-    n=1; c=1
-    while [ ${n} -le 21 ]; do
-        if [ ${n} -eq 21 ]; then
-            echo $((n-1)) > .${icon}; break
-        elif [ ${v} -le ${c} ]; then
-            echo ${n} > .${icon}; break
+# Canonical practice progress -> numbered icon (images/practice/N.png).
+# 1..20 are progress bands; 21 is the completed check. Keep this as the only
+# mapping used by score()/stats() so both cannot drift.
+function practice_progress_icon() {
+    local value="${1:-0}" n=1 c=1
+    case "${value}" in ''|*[!0-9]*) value=0 ;; esac
+    while [ "${n}" -le 21 ]; do
+        if [ "${n}" -eq 21 ]; then
+            printf '20'
+            return 0
+        elif [ "${value}" -le "${c}" ]; then
+            printf '%s' "${n}"
+            return 0
         fi
-        (( c=c+5 ))
-        (( n++ ))
+        c=$((c + 5))
+        n=$((n + 1))
     done
+    printf '1'
+}
+
+# Count the notes in a C candidate list that have a real MP3, without
+# mutating the list. This keeps count_seccion_active_practice aligned with the
+# filtered candidate set.
+function practice_c_eligible_count() {
+    local list="$1" out _n
+    [ -f "$list" ] || { printf '0'; return; }
+    out="$DT/c.eligible.$$"
+    practice_c_filter_tmp "$list" "$out" count >/dev/null 2>&1 || :
+    _n="$(grep -Ecv '#|^$' "$out" 2>/dev/null)"
+    case "${_n}" in ''|*[!0-9]*) _n=0 ;; esac
+    rm -f "$out"
+    printf '%s' "${_n}"
+}
+
+# Reconcile the session-side practice files with SQLite's canonical Learning
+# membership. .0/.1/.2/.3 are session state; notes no longer in Learning are
+# removed. .l is derived from the unique .1 lines, and a completed .lock is
+# kept only when the section is actually complete (or .0 was removed on
+# completion). Every write is atomic and a second run is a no-op.
+practice_sync_session_files() {
+    local p="$1" tmp _l_valid=0 _l_file=0 _section=0 _learned=0 _line
+    local _dest
+    [ -f "./${p}.0" ] || :
+    if [ -f "$DT/.learn_members.$$" ]; then
+        rm -f "$DT/.learn_members.$$"
+    fi
+    printf '%s
+' "${list_learn:-}" | sed '/^$/d' | sort -u > "$DT/.learn_members.$$"
+    if [ -f "./${p}.0" ]; then
+        tmp="$DT/${p}.sync.$$"
+        awk 'NR==FNR{ if($0!="") keep[$0]=1; next } ($0 in keep)'             "$DT/.learn_members.$$" "./${p}.0" > "$tmp" 2>/dev/null || : > "$tmp"
+        if cmp -s "./${p}.0" "$tmp"; then
+            rm -f "$tmp"
+        else
+            mv -f "$tmp" "./${p}.0"
+        fi
+    fi
+    rm -f "$DT/.learn_members.$$"
+
+    if [ -f "./${p}.1" ]; then
+        _l_file="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "./${p}.1" 2>/dev/null             | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+        case "${_l_file}" in ''|*[!0-9]*) _l_file=0 ;; esac
+    fi
+    if [ -f "./${p}.l" ]; then
+        _l_valid="$(sed -n '1p' "./${p}.l" 2>/dev/null)"
+        case "${_l_valid}" in ''|*[!0-9]*) _l_valid=0 ;; esac
+    fi
+    # Do not create progress for a session that never ran. If .l exists, its
+    # value is repaired from the current .1 set; a missing .l is left absent.
+    if [ -f "./${p}.l" ] && [ "$_l_valid" != "$_l_file" ]; then
+        printf '%s\n' "$_l_file" > "./${p}.l"
+    fi
+
+    if [ -f "./${p}.lock" ] && ! grep -q 'wait' "./${p}.lock" 2>/dev/null; then
+        if [ -f "./${p}.0" ]; then
+            _section="$(grep -Ecv '#|^$' "./${p}.0" 2>/dev/null)"
+            case "${_section}" in ''|*[!0-9]*) _section=0 ;; esac
+            _learned="$(sed -n '1p' "./${p}.l" 2>/dev/null)"
+            case "${_learned}" in ''|*[!0-9]*) _learned="$_l_file" ;; esac
+            if [ "$_section" -gt 0 ] && [ "$_learned" -lt "$_section" ]; then
+                rm -f "./${p}.lock"
+            fi
+        fi
+    fi
+}
+
+# If a practice was interrupted after writing .session_results/.1/.2/.3 but
+# before/while SQLite/logs were updated, replay the existing idempotent
+# persistence step. No new session id or evidence is invented: the rows keep
+# the session id already present in .session_results.
+practice_recover_saved_stats() {
+    [ -f "./.session_results" ] || return 0
+    save_score >/dev/null 2>&1 || :
+    return 0
+}
+
+# Distinct R1-known names in the cycle file .1.
+function practice_r1_unique_count() { # $1=practice letter
+    local p="$1" n=0
+    if [ -f "./${p}.1" ]; then
+        n="$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "./${p}.1" 2>/dev/null             | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+        case "${n}" in ''|*[!0-9]*) n=0 ;; esac
+    fi
+    printf '%s' "${n}"
+}
+
+# R1-known set for the current practice cycle. .1 is the cycle file: unlike
+# .session_results it survives session restarts and contains only R1-known
+# items. A completed lock invalidates the visible counter.
+function practice_cycle_r1_count() { # $1=practice letter
+    local p="$1"
+    if [ -f "./${p}.lock" ] && ! grep -q 'wait' "./${p}.lock" 2>/dev/null; then
+        return 0
+    fi
+    practice_r1_unique_count "$p"
+}
+
+# Recompute a practice icon from its current progress files. The cached
+# .1... .5 values are never trusted as the sole source of a completed/partial
+# state: .lock (completed), .l (learned count) and .0 (section size) are the
+# practice state sources available today.
+function practice_refresh_icon() { # $1=practice letter $2=icon index
+    local p="$1" idx="$2" learned=0 section=0 value=0
+    if [ -f "./${p}.lock" ] && ! grep -q 'wait' "./${p}.lock" 2>/dev/null; then
+        echo 21 > "./.${idx}"
+        return 0
+    fi
+    if [ -f "./${p}.l" ]; then
+        learned="$(sed -n '1p' "./${p}.l" 2>/dev/null)"
+        case "${learned}" in ''|*[!0-9]*) learned=0 ;; esac
+    fi
+    # .l can be absent after an interruption; the cycle file .1 is still the
+    # source of R1-known items, so derive the visual progress from it.
+    if [ ! -f "./${p}.l" ] || [ "${learned:-0}" -eq 0 ]; then
+        learned="$(practice_r1_unique_count "$p")"
+    fi
+    if [ -f "./${p}.0" ]; then
+        if [ "$p" = "c" ]; then
+            section="$(practice_c_eligible_count "./${p}.0")"
+        else
+            section="$(grep -Ecv '#|^$' "./${p}.0" 2>/dev/null)"
+        fi
+    fi
+    case "${section}" in ''|*[!0-9]*) section=0 ;; esac
+    [ "${section}" -le 0 ] && section=1
+    value=$((100 * learned / section))
+    [ "${value}" -gt 100 ] && value=100
+    practice_progress_icon "${value}" > "./.${idx}"
+}
+
+# stats for icons (kept for compatibility; score() calls it)
+function stats() {
+    practice_progress_icon "${v:-0}" > ".${icon}"
 }
 
 function scoreschk() {
@@ -116,6 +257,9 @@ function scoreschk() {
 
 function score() {
     rm ./*.tmp
+    # Consolidación idempotente de las conocidas R1 de esta sesión en el
+    # acumulado persistente (.1). El marcador evita dobles callbacks.
+    practice_session_r1_consolidate "${dir_practice:-$PWD}" "${active_practice:-}"
     [ ! -f ./$active_practice.l ] && touch ./$active_practice.l
     if [[ $(($(< ./$active_practice.l)+count_easy)) -ge ${count_seccion_active_practice} ]] && \
     [[ ${count_seccion_active_practice} -gt 0 ]]; then
@@ -129,23 +273,21 @@ function score() {
         echo 21 > .${icon}
         strt 1
     else
-        [ -f ./$active_practice.l ] && echo $(($(< ./$active_practice.l)+count_easy)) > ./$active_practice.l \
-        || echo ${count_easy} > ./$active_practice.l; _log $active_practice
+        _l_prev="$(sed -n '1p' "./$active_practice.l" 2>/dev/null)"
+        case "${_l_prev}" in ''|*[!0-9]*) _l_prev=0 ;; esac
+        if [ "$_l_prev" -gt 0 ]; then
+            echo $((_l_prev + count_easy)) > ./$active_practice.l
+        else
+            # Interrupted cycle: .1 already contains the accumulated R1 set.
+            practice_r1_unique_count "$active_practice" > ./$active_practice.l
+        fi
+        _log $active_practice
         s=$(< ./$active_practice.l)
         if [ -z "$count_seccion_active_practice" ] || [ "$count_seccion_active_practice" -eq 0 ]; then
             count_seccion_active_practice=1
         fi
         v=$((100*s/count_seccion_active_practice))
-        n=1; c=1
-        while [ ${n} -le 21 ]; do
-            if [ ${n} -eq 21 ]; then
-                echo $((n-1)) > .${icon}; break
-            elif [ ${v} -le ${c} ]; then
-                echo ${n} > ./.${icon}; break
-            fi
-            (( c=c+5 ))
-            (( n++ ))
-        done
+        practice_progress_icon "${v}" > "./.${icon}"
         save_score 1
         stats
         strt 2
@@ -1062,9 +1204,8 @@ function decide_group() {
         |awk '!a[$0]++' |wc -l > "${dir_practice}/$active_practice.l"
     elif [ $ret -eq 1 ]; then
         head -n ${split} "${dir_practice}/$active_practice.group" > "${dir_practice}/$active_practice.tmp"
-        grep -Fxvf "${dir_practice}/$active_practice.tmp" "${dir_practice}/$active_practice.1" \
-        |sed '/^$/d' > "${dir_practice}/$active_practice.1tmp"
-        mv -f "${dir_practice}/$active_practice.1tmp" "${dir_practice}/$active_practice.1"
+        # Repetir un grupo no elimina el R1 ya conocido del ciclo. .1 only
+        # changes by adding new R1 answers or by an explicit cycle restart.
         sed '/^$/d' "${dir_practice}/$active_practice.1" \
         |awk '!a[$0]++' |wc -l > "${dir_practice}/$active_practice.l"
         export count_easy=0 count_hard=0 count_learn=0 step=1
@@ -1162,6 +1303,7 @@ function practices() {
     if [ "$active_practice" = "c" ]; then
         practice_c_filter_tmp "${dir_practice}/$active_practice.tmp" \
             "${dir_practice}/$active_practice.tmp"
+        count_seccion_active_practice="$(practice_c_eligible_count "${dir_practice}/$active_practice.0")"
     fi
 
     if [[ ${count_seccion_active_practice} -lt 1 ]]; then
@@ -1214,9 +1356,11 @@ function strt() {
     
      
     
+    practice_recover_saved_stats
     i=1
     _pra_set="${active_practice+set}"; _pra_prev="${active_practice-}"
     for practice in a b c d e; do
+        practice_sync_session_files "$practice"
         if [ ! -s "./$practice.0" ]; then
 			active_practice=${practice}; get_notes start
 		fi
@@ -1235,7 +1379,7 @@ function strt() {
         else 
             unset plus${practice}
         fi
-        if [ ! -f ./.${i} ]; then echo 1 > ./.${i}; fi
+        practice_refresh_icon "$practice" "$i"
         ((i=i+1))
     done
     if [ -n "${_pra_set}" ]; then active_practice="${_pra_prev}"; else unset active_practice; fi
@@ -1269,11 +1413,16 @@ function strt() {
     global_learn="$(practice_log_count "${dir_practice}/log2")"
     global_hard="$(practice_log_count "${dir_practice}/log3")"
     global_learnt="$(practice_learnt_count "${tpcdb:-}")"
-    easy_a="$(practice_evidence_easy_count "${tpcdb:-}" a)"
-    easy_b="$(practice_evidence_easy_count "${tpcdb:-}" b)"
-    easy_c="$(practice_evidence_easy_count "${tpcdb:-}" c)"
-    easy_d="$(practice_evidence_easy_count "${tpcdb:-}" d)"
-    easy_e="$(practice_evidence_easy_count "${tpcdb:-}" e)"
+    # R1 del panel: acumulado persistente por modalidad. Verde y vacío si la
+    # práctica ya está completada (practice_cycle_r1_count devuelve vacío).
+    _practice_r1_green() {
+        [ -n "${1:-}" ] && printf "<span color='#4C8C12'>%s</span>" "$1"
+    }
+    r1_a="$(_practice_r1_green "$(practice_cycle_r1_count a)")"
+    r1_b="$(_practice_r1_green "$(practice_cycle_r1_count b)")"
+    r1_c="$(_practice_r1_green "$(practice_cycle_r1_count c)")"
+    r1_d="$(_practice_r1_green "$(practice_cycle_r1_count d)")"
+    r1_e="$(_practice_r1_green "$(practice_cycle_r1_count e)")"
 
     if [[ "${1}" = 1 ]]; then
 
@@ -1304,12 +1453,12 @@ function strt() {
     --no-headers --expand-column=3 --hide-column=1 \
     --width=${sz[0]} --height=${sz[1]} --borders=10 \
     --ellipsize=end --wrap-width=200 --ellipsize-cols=1 \
-    --column="Action" --column="Pick":IMG --column="Label" --column="Easy":NUM \
-    "a" "$DS/images/practice/$(< ./.1).png" "$label_count_a $label_pra$congr1" "${easy_a}"  \
-    "b" "$DS/images/practice/$(< ./.2).png" "$label_count_b $label_prb$congr2" "${easy_b}" \
-    "c" "$DS/images/practice/$(< ./.3).png" "$label_count_c $label_prc$congr3" "${easy_c}" \
-    "d" "$DS/images/practice/$(< ./.4).png" "$label_count_d $label_prd$congr4" "${easy_d}" \
-    "e" "$DS/images/practice/$(< ./.5).png" "$label_count_e $label_pre$congr5" "${easy_e}" \
+    --column="Action" --column="Pick":IMG --column="Label" --column="R1":TXT \
+    "a" "$DS/images/practice/$(< ./.1).png" "$label_count_a $label_pra$congr1" "${r1_a}"  \
+    "b" "$DS/images/practice/$(< ./.2).png" "$label_count_b $label_prb$congr2" "${r1_b}" \
+    "c" "$DS/images/practice/$(< ./.3).png" "$label_count_c $label_prc$congr3" "${r1_c}" \
+    "d" "$DS/images/practice/$(< ./.4).png" "$label_count_d $label_prd$congr4" "${r1_d}" \
+    "e" "$DS/images/practice/$(< ./.5).png" "$label_count_e $label_pre$congr5" "${r1_e}" \
     --button="$(gettext "Restart")":3 \
     --button="$(gettext "Start")":0)"
     ret=$?

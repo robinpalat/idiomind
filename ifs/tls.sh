@@ -295,7 +295,7 @@ function v2_display_name() {
 function v2_materialize() {
     local json="$1" code="$2" out="$3"
     jq -r --arg c "$code" '
-        .items | to_entries[] | .key as $t | .value as $v
+        .items | to_entries[] | .value as $v | ($v.trgt // .key) as $t
         | ($v.src[$c] // {text: "", wrds: ""}) as $s
         | "trgt{\($t)}srce{\($s.text)}exmp{\($v.exmp // "")}defn{\($v.defn // "")}note{\($v.note // "")}wrds{\($s.wrds // "")}grmr{\($v.grmr // "")}tags{\($v.tags // "")}mark{\($v.mark // "")}refr{\($v.refr // "")}imag{\($v.imag // "")}imgr{\($v.imgr // "")}link{\($v.link // "")}cdid{\($v.cdid // "")}type{\($v.type // "")}"' \
         "$json" >"$out" 2>/dev/null
@@ -1401,7 +1401,9 @@ colorize() {
 				elif [ "$auto_chk" = TRUE ] && [ "$eligible" = true ]; then
 					item_chk=TRUE
 					if [ -z "${origin_map[$item]:-}" ] && [ -z "${pending_map[$item]:-}" ]; then
-						practice_pending_set "$_tpcdb" "$item" auto >/dev/null 2>&1 || :
+						if ! practice_pending_set "$_tpcdb" "$item" auto >/dev/null 2>&1; then
+						    item_chk=FALSE
+						fi
 					fi
 				fi
 				if [ "$eligible" = true ]; then

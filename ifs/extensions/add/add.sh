@@ -10,6 +10,11 @@ $(gettext "If necessary, close the program from the panel icon and start it agai
     exit 1
 fi
 
+if [ -r "${DS:-/usr/share/idiomind}/ifs/grmr.sh" ]; then
+    # shellcheck source=/dev/null
+    source "${DS:-/usr/share/idiomind}/ifs/grmr.sh"
+fi
+
 if [ -n "${DS:-}" ] && [ -r "$DS/gui/add.sh" ]; then
     # shellcheck source=/dev/null
     source "$DS/gui/add.sh"
@@ -54,20 +59,39 @@ function mksure() {
 }
 
 # Pushes a row to the open topic dialog's live list (if any).
-# The dialog (notebook_1 in ifs/extensions/main/items_list.sh) feeds its
-# yad --list --listen from $DT/list_<md5(tpc)>.fifo; the fifo exists only
-# while that topic's dialog is open, and only for the open topic, so notes
-# added to other topics are never pushed. The O_RDWR open never blocks even
-# with no reader (crash residue): a 4-line row always fits in the pipe buffer.
+# The dialog (notebook_1 in gui/topic.sh) feeds its yad --list --listen from
+# $DT/list_<md5(tpc)>.fifo; the fifo exists only while that topic's dialog is
+# open, and only for the open topic, so notes added to other topics are never
+# pushed. The O_RDWR open never blocks even with no reader (crash residue):
+# a 5-line row always fits in the pipe buffer. The five lines are
+# name/POS/ID/CHK/TIP; POS feeds vwr(), ID is the stable SQLite rowid and
+# TIP is the tooltip.
 function live_list_push() {
-    local _trgt="$1" _srce="$2" _lf _pos
+    local _trgt="$1" _srce="$2" _id="${3:-}" _num _lf _pos
+    _num="${_id#id:}"
+    case "$_num" in ''|*[!0-9]*) return 0 ;; esac
     _lf="$DT/list_$(printf '%s' "${tpe}" | md5sum | cut -c1-12).fifo"
     [ -p "$_lf" ] || return 0
-    _pos=$(tpc_db 5 learning | grep -Fxon -m1 -e "${_trgt}" | cut -d: -f1)
+    # POS debe coincidir con tpc_db 5 learning (usado por vwr_resolve).
+    _pos=$(tpc_db 5 learning | grep -Fxn -e "${_trgt}" | tail -n 1 | cut -d: -f1)
     [ -n "$_pos" ] || return 0
+    # A title/source with '|' or a literal newline would shift the live row
+    # into the wrong YAD columns. Sanitize only the rendered copy.
     exec 9<>"$_lf" 2>/dev/null || return 0
-    printf '%s\n%s\n%s\n%s\n' "${_trgt}" "${_pos}" "FALSE" "${_srce}" >&9 2>/dev/null || true
+    printf '%s\n%s\n%s\n%s\n%s\n' "$(yad_cell "${_trgt}")" "${_pos}" \
+        "id:${_num}" "FALSE" "$(yad_cell "${_srce}")" >&9 2>/dev/null || true
     exec 9>&- 2>/dev/null || true
+}
+
+function live_list_push_new() {
+    local _trgt="$1" _srce="$2" _id _map
+    _id="$(sqlite3 "$DC_tlt/tpc" \
+        "select rowid from learning where list='${_trgt//\'/\'\'}' order by rowid desc limit 1;" 2>/dev/null)"
+    _map="$DT/list_$(printf '%s' "${tpe}" | md5sum | cut -c1-12).ids"
+    if [ -n "$_id" ] && [ -f "$_map" ]; then
+        printf '%s\t%s\n' "$_id" "$_trgt" >> "$_map" 2>/dev/null || :
+    fi
+    live_list_push "$_trgt" "$_srce" "id:${_id}"
 }
 
 function index() {
@@ -87,6 +111,34 @@ function index() {
         for ta in "${tas[@]}"; do
             tpc_db 7 "$ta" "${trgt_mod}" "${trgt}"
         done
+
+        # Rename also moves the UID-less metadata keyed by note name. Practice
+        # logs are files and are handled by sust() below; SQLite evidence and
+        # origin/pending need an explicit migration or they become orphaned.
+        if [ -f "${DC_tlt}/tpc" ]; then
+            _old_sql="${trgt//\'/\'\'}"
+            _new_sql="${trgt_mod//\'/\'\'}"
+            if [ "$(sqlite3 "${DC_tlt}/tpc" "select count(*) from sqlite_master where type='table' and name='Practice_evidence';" 2>/dev/null)" = "1" ]; then
+                sqlite3 "${DC_tlt}/tpc" "pragma busy_timeout=500;
+                insert or ignore into Practice_evidence
+                    (note,modality,easy_sessions,last_result,last_session,updated,active)
+                select '${_new_sql}',modality,easy_sessions,last_result,last_session,updated,active
+                from Practice_evidence where note='${_old_sql}';
+                delete from Practice_evidence where note='${_old_sql}';" 2>/dev/null || :
+            fi
+            if [ "$(sqlite3 "${DC_tlt}/tpc" "select count(*) from sqlite_master where type='table' and name='Learned_origin';" 2>/dev/null)" = "1" ]; then
+                sqlite3 "${DC_tlt}/tpc" "pragma busy_timeout=500;
+                insert or ignore into Learned_origin(note,origin,updated)
+                select '${_new_sql}',origin,updated from Learned_origin where note='${_old_sql}';
+                delete from Learned_origin where note='${_old_sql}';" 2>/dev/null || :
+            fi
+            if [ "$(sqlite3 "${DC_tlt}/tpc" "select count(*) from sqlite_master where type='table' and name='Learned_pending';" 2>/dev/null)" = "1" ]; then
+                sqlite3 "${DC_tlt}/tpc" "pragma busy_timeout=500;
+                insert or ignore into Learned_pending(note,origin,updated)
+                select '${_new_sql}',origin,updated from Learned_pending where note='${_old_sql}';
+                delete from Learned_pending where note='${_old_sql}';" 2>/dev/null || :
+            fi
+        fi
 
         if [ -d "${DC_tlt}/practice" ]; then
             cd ~ && cd "${DC_tlt}/practice"
@@ -112,7 +164,7 @@ function index() {
                     "${wrds}" "${grmr}" "${tags}" "${mark}" "${refr}" \
                     "${imag}" "${link}" "${cdid}" "${type}"
                     echo -e "${trgt}\nFALSE\n${srce}" >> "${DC_tlt}/index"
-                    live_list_push "${trgt}" "${srce}"
+                    live_list_push_new "${trgt}" "${srce}"
                     eval newline="$(sed -n 2p $DS/default/vars)"
                     echo "${newline}" >> "${DC_tlt}/data"
                 
@@ -124,7 +176,7 @@ function index() {
                     "${wrds}" "${grmr}" "${tags}" "${mark}" "${refr}" \
                     "${imag}" "${link}" "${cdid}" "${type}"
                     echo -e "${trgt}\nFALSE\n${srce}" >> "${DC_tlt}/index"
-                    live_list_push "${trgt}" "${srce}"
+                    live_list_push_new "${trgt}" "${srce}"
                     eval newline="$(sed -n 2p $DS/default/vars)"
                    echo "${newline}" >> "${DC_tlt}/data"
                 fi
@@ -134,58 +186,146 @@ function index() {
 	flock -u 9
 }
 
-load_grammar_sets() {
+# Actualiza sólo la ocurrencia seleccionada de words/sentences. Las listas
+# tipadas no guardan identidad propia; para no tocar otra homónima se usa el
+# rowid de Data/estado cuando coincide y, si no, sólo se acepta una única fila
+# con el nombre antiguo. Con varias candidatas no demostrables devuelve 2 y el
+# llamador debe abortar sin cambios.
+index_edit_type_row() { # $1=topic $2=Data rowid $3=old $4=new $5=old_type $6=new_type [$7=state rowid]
+    local _topic="${1}" _did="${2}" _old="${3}" _new="${4}" _ot="${5}" _nt="${6}" _sid="${7:-}"
+    local _db _otbl _ntbl _old_sql _new_sql _row _n _cand
+    local -a _cands=()
+    [[ "${_did}" =~ ^[0-9]+$ ]] || return 1
+    case "${_ot}" in 1) _otbl=words ;; 2) _otbl=sentences ;; *) return 1 ;; esac
+    case "${_nt}" in 1) _ntbl=words ;; 2) _ntbl=sentences ;; *) return 1 ;; esac
+    [ -n "${_old}" ] && [ -n "${_new}" ] || return 1
+    _db="$DM_tl/${_topic}/.conf/tpc"
+    [ -f "${_db}" ] || return 1
+    _old_sql="${_old//\'/\'\'}"
+    _new_sql="${_new//\'/\'\'}"
+    _cands=("${_did}")
+    [[ "${_sid}" =~ ^[0-9]+$ ]] && [ "${_sid}" != "${_did}" ] && _cands+=("${_sid}")
 
-    declare -gA PRONOUNS=()
-    declare -gA NOUNS_ADJ=()
-    declare -gA NOUNS_VERBS=()
-    declare -gA CONJUNCTIONS=()
-    declare -gA PREPOSITIONS=()
-    declare -gA ADVERBS=()
-    declare -gA ADJECTIVES=()
-    declare -gA VERBS=()
+    _row=""
+    for _cand in "${_cands[@]}"; do
+        _row="$(sqlite3 "${_db}" \
+            "select rowid from ${_otbl} where rowid=${_cand} and list='${_old_sql}' limit 1;" \
+            2>/dev/null)"
+        [ -n "${_row}" ] && break
+    done
+    if [ -z "${_row}" ]; then
+        _n="$(sqlite3 "${_db}" \
+            "select count(*) from ${_otbl} where list='${_old_sql}';" 2>/dev/null)"
+        case "${_n}" in ''|*[!0-9]*) return 1 ;; esac
+        [ "${_n}" -eq 1 ] || return 2
+        _row="$(sqlite3 "${_db}" \
+            "select rowid from ${_otbl} where list='${_old_sql}' limit 1;" 2>/dev/null)"
+    fi
+    [ -n "${_row}" ] || return 1
 
-    while IFS=$'\t' read -r category word; do
-        [[ -z "$word" ]] && continue
+    if [ "${_otbl}" = "${_ntbl}" ]; then
+        [ "${_old}" != "${_new}" ] || return 0
+        sqlite3 "${_db}" "pragma busy_timeout=500;
+            update ${_otbl} set list='${_new_sql}' where rowid=${_row};" \
+            >/dev/null 2>&1 || return 1
+        return 0
+    fi
 
-        case "$category" in
-            pronouns)
-                PRONOUNS["$word"]=1 ;;
-            nouns_adjetives)
-                NOUNS_ADJ["$word"]=1 ;;
-            nouns_verbs)
-                NOUNS_VERBS["$word"]=1 ;;
-            conjunctions)
-                CONJUNCTIONS["$word"]=1 ;;
-            prepositions)
-                PREPOSITIONS["$word"]=1 ;;
-            adverbs)
-                ADVERBS["$word"]=1 ;;
-            adjetives)
-                ADJECTIVES["$word"]=1 ;;
-            verbs)
-                VERBS["$word"]=1 ;;
-        esac
+    sqlite3 "${_db}" "pragma busy_timeout=500;
+        begin;
+        delete from ${_otbl} where rowid=${_row};
+        insert into ${_ntbl} (list) values ('${_new_sql}');
+        commit;" >/dev/null 2>&1 || {
+            sqlite3 "${_db}" "rollback;" >/dev/null 2>&1 || :
+            return 1
+        }
+    return 0
+}
 
-    done < <(
-        sqlite3 -separator $'\t' "$db" '
-            SELECT "pronouns", items FROM pronouns
-            UNION ALL
-            SELECT "nouns_adjetives", items FROM nouns_adjetives
-            UNION ALL
-            SELECT "nouns_verbs", items FROM nouns_verbs
-            UNION ALL
-            SELECT "conjunctions", items FROM conjunctions
-            UNION ALL
-            SELECT "prepositions", items FROM prepositions
-            UNION ALL
-            SELECT "adverbs", items FROM adverbs
-            UNION ALL
-            SELECT "adjetives", items FROM adjetives
-            UNION ALL
-            SELECT "verbs", items FROM verbs;
-        '
-    )
+# Renombrado selectivo de una fila (D1). Mantiene el mismo contrato de
+# bloqueo que index() y no toca las demás notas homónimas.
+index_edit_row() { # $1=topic $2=list(1|2) $3=state rowid $4=Data rowid [5=old type 6=new type]
+    local _topic="${1}" _list="${2}" _sid="${3}" _did="${4}"
+    local _ot="${5:-${type}}" _nt="${6:-${type_mod:-${5:-${type}}}}"
+    local _tbl _old _new _old_sql _new_sql _others _rc
+    local ta
+    case "${_list}" in
+        1) _tbl=learning ;;
+        2) _tbl=learnt ;;
+        *) return 1 ;;
+    esac
+    [[ "${_sid}" =~ ^[0-9]+$ ]] && [[ "${_did}" =~ ^[0-9]+$ ]] || return 1
+    DC_tlt="$DM_tl/${_topic}/.conf"
+    _old="${trgt}"; _new="${trgt_mod}"
+    [ -n "${_old}" ] && [ -n "${_new}" ] || return 1
+    _old_sql="${_old//\'/\'\'}"
+    _new_sql="${_new//\'/\'\'}"
+    # Revalidar identidad antes de tocar listas o metadatos.
+    if declare -F note_data_rowid >/dev/null 2>&1; then
+        local _resolved
+        _resolved="$(note_data_rowid "${_list}" "${_sid}" 2>/dev/null)"
+        [ $? -eq 0 ] && [ "${_resolved}" = "${_did}" ] || return 1
+    fi
+    [ "$(sqlite3 "$DC_tlt/tpc" "select count(*) from Data where rowid=${_did} and trgt='${_old_sql}';" 2>/dev/null)" = 1 ] || return 1
+    [ "$(sqlite3 "$DC_tlt/tpc" "select count(*) from ${_tbl} where rowid=${_sid} and list='${_old_sql}';" 2>/dev/null)" = 1 ] || return 1
+    _others="$(sqlite3 "$DC_tlt/tpc" \
+        "select count(*) from Data where trgt='${_old_sql}' and rowid<>${_did};" \
+        2>/dev/null)"
+    case "${_others}" in ''|*[!0-9]*) _others=0 ;; esac
+
+    local _lockfile="$DT/i_lk"
+    exec 9>"${_lockfile}"
+    flock -x 9
+
+    # Sólo la fila de estado seleccionada.
+    sqlite3 "$DC_tlt/tpc" "pragma busy_timeout=500;
+        update ${_tbl} set list='${_new_sql}'
+        where rowid=${_sid} and list='${_old_sql}';" 2>/dev/null || :
+
+    # D7: la lista tipada de la ocurrencia seleccionada. No se tocan las
+    # homónimas no seleccionadas ni se deduplica el nombre nuevo.
+    index_edit_type_row "${_topic}" "${_did}" "${_old}" "${_new}" \
+        "${_ot}" "${_nt}" "${_sid}"
+    _rc=$?
+    if [ "${_rc}" -ne 0 ]; then
+        flock -u 9
+        exec 9>&- 2>/dev/null || :
+        return "${_rc}"
+    fi
+
+    # La evidencia/origen/pending y los logs están indexados por nombre. Si
+    # queda otra nota homónima, se conservan para ella; si era la última,
+    # se migran como en el renombrado histórico.
+    if [ "${_others}" -eq 0 ]; then
+        if [ -f "${DC_tlt}/tpc" ]; then
+            sqlite3 "$DC_tlt/tpc" "pragma busy_timeout=500;
+                insert or ignore into Practice_evidence
+                    (note,modality,easy_sessions,last_result,last_session,updated,active)
+                select '${_new_sql}',modality,easy_sessions,last_result,last_session,updated,active
+                from Practice_evidence where note='${_old_sql}';
+                delete from Practice_evidence where note='${_old_sql}';
+                insert or ignore into Learned_origin(note,origin,updated)
+                select '${_new_sql}',origin,updated from Learned_origin where note='${_old_sql}';
+                delete from Learned_origin where note='${_old_sql}';
+                insert or ignore into Learned_pending(note,origin,updated)
+                select '${_new_sql}',origin,updated from Learned_pending where note='${_old_sql}';
+                delete from Learned_pending where note='${_old_sql}';" 2>/dev/null || :
+        fi
+        if [ -d "${DC_tlt}/practice" ]; then
+            local _cwd; _cwd="$(pwd)"
+            cd "$HOME" && cd "${DC_tlt}/practice" || :
+            while read -r _f; do
+                if grep -Fxo "${_old}" "${_f}" >/dev/null 2>&1; then
+                    sed -i "s|^${_old}$|${_new}|" "${_f}"
+                fi
+            done < <(ls ./* 2>/dev/null)
+            cd "${_cwd}" 2>/dev/null || cd /
+        fi
+    fi
+
+    flock -u 9
+    exec 9>&- 2>/dev/null || :
+    return 0
 }
 
 function sentence_p() {
@@ -228,43 +368,16 @@ function sentence_p() {
     cat "${aw}.1" | sed 's/\./\n/g' |tr -d '!?¿,;.' | sed 's/^ *//g' \
     |sed -e 's/ \+/ /g' |sed -e 's/.*\]\[\"//g' |sed -e 's/ *$//; /^$/d' > "${aw}"
 
-	load_grammar_sets
-	
-	while IFS= read -r wrd; do
+    : > "$DT_r/g.$r"
+    if grmr_language_supported "${lgt:-}"; then
+        local -a grmr_tokens=() grmr_specs=()
+        mapfile -t grmr_tokens < <(grmr_tokenize "${trgt_p}")
+        if [ "${#grmr_tokens[@]}" -gt 0 ]; then
+            mapfile -t grmr_specs < <(grmr_ids_for_tokens "${db:-${DS:-/usr/share/idiomind}/default/dicts/${lgt:-}}" "${grmr_tokens[@]}")
+            printf '%s\n' "${grmr_specs[@]}" > "$DT_r/g.$r"
+        fi
+    fi
 
-		w="${wrd,,}"
-		w="$(printf '%s' "$w" | tr -d '\.,;“”"')"
-
-		if [[ -n "${PRONOUNS[$w]+x}" ]]; then
-			printf "<span color='#3E539A'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		elif [[ -n "${NOUNS_ADJ[$w]+x}" ]]; then
-			printf "<span color='#496E60'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		elif [[ -n "${NOUNS_VERBS[$w]+x}" ]]; then
-			printf "<span color='#62426A'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		elif [[ -n "${CONJUNCTIONS[$w]+x}" ]]; then
-			printf "<span color='#90B33B'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		elif [[ -n "${PREPOSITIONS[$w]+x}" ]]; then
-			printf "<span color='#D67B2D'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		elif [[ -n "${ADVERBS[$w]+x}" ]]; then
-			printf "<span color='#9C68BD'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		elif [[ -n "${ADJECTIVES[$w]+x}" ]]; then
-			printf "<span color='#3E8A3B'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		elif [[ -n "${VERBS[$w]+x}" ]]; then
-			printf "<span color='#CF387F'>%s</span>\n" "$wrd" >> "$DT_r/g.$r"
-
-		else
-			printf "%s\n" "$wrd" >> "$DT_r/g.$r"
-		fi
-
-	done < <(sed 's/ /\n/g' <<< "${trgt_p}")
-    
     touch "$DT_r/A.$r" "$DT_r/B.$r" "$DT_r/g.$r"; bcle=1
     trgt_q="$(sed "s|'|''|g" <<< "${trgt}")"
     
@@ -309,10 +422,10 @@ function sentence_p() {
         done
     fi
     if [ ${1} = 1 ]; then
-        export grmr="$(sed ':a;N;$!ba;s/\n/ /g' "$DT_r/g.$r")"
+        export grmr="$(paste -sd';' "$DT_r/g.$r" 2>/dev/null)"
         export wrds="$(tr '\n' '_' < "$DT_r/B.$r")"
     elif [ ${1} = 2 ]; then
-        export grmr_mod="$(sed ':a;N;$!ba;s/\n/ /g' "$DT_r/g.$r")"
+        export grmr_mod="$(paste -sd';' "$DT_r/g.$r" 2>/dev/null)"
         export wrds_mod="$(tr '\n' '_' < "$DT_r/B.$r")"
     fi
 }

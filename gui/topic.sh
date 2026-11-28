@@ -15,6 +15,13 @@ fi
 
 
 function vwr() {
+    local vwr_state_id="" vwr_data_id=""
+
+    # YAD añade todas las columnas de la fila al dclick-action. La cuarta
+    # columna oculta es id:<rowid> de la tabla de estado seleccionada.
+    if [[ "${4:-}" =~ ^id:([0-9]+)$ ]]; then
+        vwr_state_id="${BASH_REMATCH[1]}"
+    fi
 
     if [ -f "${DC_tlt}/slng_err" ]; then
         yad --title="Idiomind" --class=Idiomind --name=Idiomind \
@@ -32,13 +39,13 @@ function vwr() {
             return 1
         fi
     fi
-    vwr_resolve "${1}" "${2}" "${3}"
+    vwr_resolve "${1}" "${2}" "${3}" "${vwr_state_id}"
 
     vwr_term_view "${1}"
     ret=$?
         if ps -A | pgrep -f 'play'; then killall play & fi
         if [ ${ret} -eq 4 ]; then
-            vwr_do_edit ${1} ${index_pos} ${text_missing} &
+            vwr_do_edit ${1} ${index_pos} ${text_missing} "${vwr_state_id}" "${vwr_data_id}" &
         elif [ ${ret} -eq 2 ]; then
             ff=$((index_pos+1))
             vwr_spawn ${1} "" ${ff} &
@@ -75,20 +82,74 @@ topic_language_notice() {
 # groups (name, pos, chk, tip). pos is resolved by exact unique match
 # against the table snapshot in $ls1, so it stays correct even if the
 # displayed order differs from the table order; unknown names fall back
-# to the display counter. Feeds the hidden @fore@ column whose value
+# to the display counter. Feeds the hidden POS column whose value
 # yad appends to --dclick-action, so vwr() receives it as numeric $3.
+#
+# Both the snapshot and the stream are sanitized first: a title or source
+# containing '|', CR or a literal newline would otherwise shift the
+# following cells (and could make a title land on a YAD attribute column).
 add_pos_col() {
-    awk 'NR==FNR { if (!($0 in pos)) pos[$0]=FNR; next }
-        { f=(FNR-1)%3; if (f==0) { nm=$0; c++ } else if (f==1) { ck=$0 }
-          else { print nm; print ((nm != "" && nm in pos) ? pos[nm] : c); print ck; print } }' \
-        <(printf '%s\n' "${ls1}") -
+    local _map
+    if [ -n "${ls1_rows:-}" ]; then
+        _map="$ls1_rows"
+    else
+        # Compatibilidad con llamadas antiguas que solo tienen ls1: POS
+        # sigue funcionando; la columna ID queda vacía y no se persiste.
+        _map="$(printf '%s\n' "${ls1}" | sed 's/^/\t/')"
+    fi
+    awk -v sep=$'\t' '
+        function clean(s) {
+            gsub(/[[:cntrl:]]/, " ", s)
+            gsub(/\|/, " ", s)
+            return s
+        }
+        function key(s) {
+            k=s
+            gsub(/<[^>]*>/, "", k)
+            return k
+        }
+        NR==FNR {
+            if ($0 == "") next
+            n=split($0, a, sep)
+            id=a[1]; nm=a[2]
+            for (i=3; i<=n; i++) nm=nm sep a[i]
+            k=key(clean(nm))
+            occ[k]++
+            posmap[k,occ[k]]=FNR
+            idmap[k,occ[k]]=((id == "") ? "" : "id:" id)
+            next
+        }
+        { s=clean($0); f=(FNR-1)%3
+          if (f==0) { nm=s; c++; k=key(nm) } else if (f==1) { ck=s }
+          else {
+              used[k]++
+              p=posmap[k,used[k]]; id=idmap[k,used[k]]
+              if (p == "") p=c
+              print nm; print p; print id; print ck; print s
+          }
+        }' <(printf '%s\n' "$_map") -
 }
 
 # La lista Learned representa el estado Learned en verde, independientemente
 # de si la promoción fue automática o manual.
 learnt_list_feed() {
     [ -n "${ls2}" ] || return 0
-    printf '%s\n' "$ls2" | awk '{print "<span color=\"#4C8C12\">" $0 "</span>\n"NR}'
+    if [ -n "${ls2_rows:-}" ]; then
+        local _id _nm _n=0
+        while IFS=$'\t' read -r _id _nm; do
+            [ -n "${_id}" ] || continue
+            _n=$((_n+1))
+            _nm="$(printf '%s' "${_nm}" | tr '\r\n\t|' '    ' | tr -d '\000-\010\013\014\016-\037')"
+            printf '<span color="#4C8C12">%s</span>\n%s\nid:%s\n' "${_nm}" "${_n}" "${_id}"
+        done <<< "${ls2_rows}"
+        return 0
+    fi
+    printf '%s\n' "$ls2" | awk '{
+        s=$0
+        gsub(/[[:cntrl:]]/, " ", s)
+        gsub(/\|/, " ", s)
+        print "<span color=\"#4C8C12\">" s "</span>\n"NR
+    }'
 }
 
 # YAD returns 252 when the dialog is closed through the window manager
@@ -104,24 +165,148 @@ yad_close_code() {
     return "$ret"
 }
 
-# A plugged list only prints its result when it receives SIGUSR1. The
+# Aviso acotado al usuario cuando el cierre no permite aplicar las casillas.
+# No se usa un diálogo modal: el notebook ya se cerró y no debe bloquear.
+list_notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    [ -n "${DISPLAY:-}" ] || return 0
+    [ "${IDIOMIND_NONINTERACTIVE:-0}" = 1 ] && return 0
+    notify-send -i idiomind "Idiomind" "$1" -t 8000 >/dev/null 2>&1 &
+}
+
+# A plugged list only serializes its result when it receives SIGUSR1. The
 # notebook sends that signal when one of its buttons is pressed, but not
 # when the window is closed with the X button, so the checkbox state would
-# be lost and apply would find an empty cnf1. Ask the child for its state
-# periodically and keep the last value of each row, so cnf1 always holds
-# the current selection when the dialog closes.
+# be lost and apply would find an empty cnf1.
+#
+# Do NOT poll SIGUSR1 at high frequency: on YAD 0.40/GTK 3.24 every dump is
+# retained by the process (measured ~30 KB per dump for 200 rows) and
+# overlapping dumps also interleave their output, corrupting cnf1. Ask for
+# a dump once at start, then only while the user is interacting (the
+# --select-action helper touches the activity file) plus a slow safety net.
+# The awk keeps only the last value of each row. cnf1 therefore holds the
+# last *dumped* selection: a checkbox change that does not trigger
+# --select-action (a click on an already selected row) followed by an
+# immediate WM close can still be one dump behind. YAD 0.40 offers no
+# close hook that guarantees a final serialization.
 yad_list_print() {
-    local tmpfifo
+    local tmpfifo pidfile actfile syncfile errfile awkpid ypid pollpid
     tmpfifo="$DT/.yad_list_print_$$"
-    mkfifo "$tmpfifo" 2>/dev/null
-    awk -F'|' '{a[$1]=$0} END{for (k in a) print a[k]}' < "$tmpfifo" &
-    local awkpid=$!
-    yad "$@" > "$tmpfifo" 2>>"$DT/ylp_$$.err" &
-    local ypid=$!
-    ( sleep 0.3; while kill -0 "$ypid" 2>/dev/null; do kill -USR1 "$ypid" 2>/dev/null; sleep 0.05; done ) &
+    pidfile="$tmpfifo.pid"
+    actfile="$tmpfifo.act"
+    syncfile="$tmpfifo.synced"
+    errfile="$DT/ylp_$$.err"
+    rm -f "$tmpfifo" "$pidfile" "$actfile" "$syncfile"
+    mkfifo "$tmpfifo" 2>/dev/null || return 1
+    # Abrimos ambos extremos (fd8) para que el lector no se bloquee si YAD
+    # falla antes de escribir. fd9 es solo lectura para awk; fd8 se cierra
+    # tras "wait ypid" para que awk reciba EOF y vuelque cnf1.
+    exec 8<>"$tmpfifo" 2>/dev/null || return 1
+    exec 9<"$tmpfifo" 2>/dev/null || { exec 8>&- 2>/dev/null; return 1; }
+    # Cap a log left by a previous session; a repeated YAD warning must not
+    # grow without bound.
+    if [ -f "$errfile" ] && \
+       [ "$(stat -c %s "$errfile" 2>/dev/null || echo 0)" -gt 262144 ]; then
+        tail -n 200 "$errfile" > "$errfile.cap" 2>/dev/null && \
+            mv -f "$errfile.cap" "$errfile"
+    fi
+    # Persist only id|chk. POS feeds vwr() through --dclick-action; ID is
+    # the stable SQLite rowid and TIP is the tooltip. The marker written at
+    # END lets notebook_1 distinguish a completed serialization from a
+    # producer that died or produced malformed rows.
+    awk -F'|' -v syncfile="$syncfile" '
+        function emit(k) { print a[k] }
+        {
+            if ($0 ~ /^[[:space:]]*$/) next
+            id=""; chk=""
+            for (i=2; i<=NF; i++) {
+                if ($i == "TRUE" || $i == "FALSE") { chk=$i; break }
+            }
+            if (NF >= 3 && $3 ~ /^id:[0-9]+$/) id=$3
+            else if (NF >= 2 && ($2 == "TRUE" || $2 == "FALSE")) id=$1
+            else if (NF >= 3 && ($3 == "TRUE" || $3 == "FALSE")) id=$1
+            # Formatos antiguos: nombre|CHK y nombre|POS|CHK|TIP.
+            if (id != "" && chk != "") { a[id]=id "|" chk "|"; valid++ }
+            else bad++
+        }
+        END {
+            n=0
+            for (k in a) { emit(k); n++ }
+            if (bad > 0) printf "bad %d %d\n", n, bad > syncfile
+            else printf "ok %d 0\n", n > syncfile
+        }' <&9 8>&- &
+    awkpid=$!
+    exec 9<&- 2>/dev/null
+    yad "$@" > "$tmpfifo" 2>>"$errfile" 8>&- &
+    ypid=$!
+    printf '%s\n' "$ypid" > "$pidfile"
+    date +%s > "$actfile"
+    (
+        dumps=0 maxdumps="${IDIOMIND_YAD_LIST_MAX_DUMPS:-3000}"
+        countfile="$tmpfifo.count"
+        sleep 1
+        count="$(sed -n 1p "$countfile" 2>/dev/null)"
+        case "$count" in ''|*[!0-9]*) count=0 ;; esac
+        kill -USR1 "$ypid" 2>/dev/null
+        printf '%s\n' "$((count + 1))" > "$countfile" 2>/dev/null
+        dumps=1
+        capped=0
+        last_signal="$(date +%s)"
+        while kill -0 "$ypid" 2>/dev/null; do
+            sleep "${IDIOMIND_YAD_LIST_POLL:-5}"
+            now="$(date +%s)"
+            count="$(sed -n 1p "$countfile" 2>/dev/null)"
+            case "$count" in ''|*[!0-9]*) count=0 ;; esac
+            if [ "$count" -ge "$maxdumps" ]; then
+                # El techo frena las ráfagas, pero no debe dejar la lista
+                # permanentemente obsoleta: tras alcanzarlo solo quedan los
+                # volcados lentos de seguridad (5 min por defecto).
+                if [ "$capped" -eq 0 ]; then
+                    printf '%s dumps=%s limite alcanzado; solo volcados lentos cada %ss\n' \
+                        "$(date +%H:%M:%S)" "$dumps" \
+                        "${IDIOMIND_YAD_LIST_IDLE_CAPPED:-300}" \
+                        >> "$tmpfifo.health" 2>/dev/null
+                    capped=1
+                fi
+                [ $((now - last_signal)) -ge "${IDIOMIND_YAD_LIST_IDLE_CAPPED:-300}" ] \
+                    || continue
+            else
+                last="$(sed -n 1p "$actfile" 2>/dev/null)"
+                case "$last" in ''|*[!0-9]*) last=0 ;; esac
+                # Actividad reciente -> 5 s. Sin actividad se mantiene una red
+                # de seguridad lenta (30 s) que cubre un clic sobre una casilla
+                # de una fila ya seleccionada, donde YAD no emite
+                # --select-action.
+                if [ $((now - last)) -le "${IDIOMIND_YAD_LIST_ACTIVE:-30}" ]; then
+                    :
+                elif [ $((now - last_signal)) -ge "${IDIOMIND_YAD_LIST_IDLE:-30}" ]; then
+                    :
+                else
+                    continue
+                fi
+            fi
+            kill -USR1 "$ypid" 2>/dev/null
+            printf '%s\n' "$((count + 1))" > "$countfile" 2>/dev/null
+            last_signal="$now"
+            dumps=$((dumps + 1))
+            if [ $((dumps % 100)) -eq 0 ]; then
+                rss="$(awk '/VmRSS/{print $2}' "/proc/$ypid/status" 2>/dev/null)"
+                printf '%s dumps=%s rss_kb=%s\n' \
+                    "$(date +%H:%M:%S)" "$dumps" "${rss:-?}" \
+                    > "$tmpfifo.health" 2>/dev/null
+                # Un aviso repetido no puede hacer crecer el .err sin límite.
+                [ "$(stat -c %s "$errfile" 2>/dev/null || echo 0)" -gt 1048576 ] \
+                    && : > "$errfile" 2>/dev/null
+            fi
+        done
+    ) 8>&- &
+    pollpid=$!
     wait "$ypid"
+    exec 8>&- 2>/dev/null
+    kill "$pollpid" 2>/dev/null
+    wait "$pollpid" 2>/dev/null
     wait "$awkpid"
-    rm -f "$tmpfifo"
+    rm -f "$tmpfifo" "$pidfile" "$actfile"
 }
 
 # Wait for a background producer (e.g. the yad_list_print pipeline that
@@ -158,6 +343,7 @@ wait_bounded() {
 
 function notebook_1() {
     local nbret=0 printpid="" cnf3pid="" cnf4pid=""
+    LIST_APPLY_BLOCKED=0
 
     native_lang_info="$(topic_language_notice)"
     cmd_mark="'$DS/mngr.sh' 'mark_as_learned' "\"${tpc}\"" 1"
@@ -175,13 +361,18 @@ function notebook_1() {
     chk5=$(grep -c '[^[:space:]]' < "${DC_tlt}/index")
 
     list() { if [[ ${chk1} = ${chk5} ]]; then
-    cat "${DC_tlt}/index"; else [ -n "${ls1}" ] && echo -e "${ls1}" | \
+    yad_cell_stream < "${DC_tlt}/index"; else [ -n "${ls1}" ] && \
+    printf '%s\n' "${ls1}" | yad_cell_stream | \
     awk '{print ""$0"\nFALSE\n"""}'; fi; }
 
     # Live list: an external add.sh can append rows while open via --listen.
     # Fifo path formula is duplicated in ifs/extensions/add/add.sh index().
     listfifo="$DT/list_$(printf '%s' "$tpc" | md5sum | cut -c1-12).fifo"
-    rm -f "$listfifo"; mkfifo "$listfifo" 2>/dev/null
+    idmapfile="$DT/list_$(printf '%s' "$tpc" | md5sum | cut -c1-12).ids"
+    rm -f "$listfifo" "$idmapfile"; mkfifo "$listfifo" 2>/dev/null
+    # Mapa temporal id:<rowid> -> nombre original de la instantánea. Permite
+    # detectar reutilización de rowid o renombrados durante el diálogo.
+    [ -n "${ls1_rows:-}" ] && printf '%s\n' "$ls1_rows" >> "$idmapfile" 2>/dev/null
     listfeed() {
         list | add_pos_col
         while [ -p "$listfifo" ]; do timeout 5 cat "$listfifo" 2>/dev/null; done
@@ -202,6 +393,7 @@ function notebook_1() {
     --width=530 --height=560 --borders=0 --tab-borders=0 \
     --button="$(gettext "Play")":"$cmd_play" \
     --button="$(gettext "Practice")":"$cmd_prac" \
+    --button="$(gettext "Close")":2 \
     --print-xid="$DT/nb.xid" &
     local nbid=$!
     for _ in {1..30}; do [ -s "$DT/nb.xid" ] && break; sleep 0.1; done
@@ -218,12 +410,14 @@ function notebook_1() {
     --plug=$KEY --print-all --separator='|' --listen \
     --image="$DS/images/$((stts%2)).png" --image-on-top \
     --dclick-action="$DS/vwr.sh 1" \
+    --select-action="\"$DS/gui/yad_list_touch.sh\" \"$DT/.yad_list_print_$$.pid\"" \
     --print-column=1 --expand-column=1 --grid-lines=hor  --no-headers \
     --ellipsize=end --wrap-width=460 --ellipsize-cols=2 \
-    --search-column=1 --regex-search --hide-column=4 --tooltip-column=4 \
+    --search-column=1 --regex-search --hide-column=5 --tooltip-column=5 \
+    --limit=${yad_list_limit:-500} \
     --column=Name:TEXT \
     --scroll \
-    --column=@fore@ --column=Learned:CHK --column=@back@:TIP > "$cnf1" &
+    --column=POS:HD --column=ID:HD --column=Learned:CHK --column=TIP:TEXT > "$cnf1" &
     printpid=$!
     sleep 0.15
     learnt_list_feed | \
@@ -232,7 +426,8 @@ function notebook_1() {
     --dclick-action="$DS/vwr.sh 2"  \
     --expand-column=0 --no-headers \
     --ellipsize=end --wrap-width=460 --ellipsize-cols=1 \
-    --column=Name:TEXT --column=@fore@ &
+    --limit=${yad_list_limit:-500} \
+    --column=Name:TEXT --column=NR:HD --column=ID:HD &
     sleep 0.15
     yad --text-info --tabnum=3 \
     --text="<small>$(gettext "A space for notes, reminders, or anything you want to write down")</small>" \
@@ -269,6 +464,40 @@ function notebook_1() {
     [ -n "$printpid" ] && wait_bounded "$printpid" 3
     [ -n "$cnf3pid" ] && wait_bounded "$cnf3pid" 3
     [ -n "$cnf4pid" ] && wait_bounded "$cnf4pid" 3
+
+    # Sincronización explícita: sólo el cierre por botón (2/3) puede aplicar
+    # casillas, y únicamente si el productor terminó y dejó un marcador
+    # íntegro. La X/Esc (252) nunca aplica casillas: se considera descarte.
+    local syncfile sync_state sync_valid sync_bad sync_ok=0
+    syncfile="$DT/.yad_list_print_$$.synced"
+    if [ -f "$syncfile" ]; then
+        read -r sync_state sync_valid sync_bad < "$syncfile" 2>/dev/null
+        case "$sync_state" in
+            ok)
+                case "${sync_valid:-}" in
+                    ''|*[!0-9]*) sync_valid=0 ;;
+                esac
+                case "${sync_bad:-}" in
+                    ''|*[!0-9]*) sync_bad=0 ;;
+                esac
+                if [ "$sync_bad" -eq 0 ] && \
+                   { [ "$sync_valid" -gt 0 ] || [ "${cfg1:-0}" -eq 0 ]; }; then
+                    sync_ok=1
+                fi
+                ;;
+        esac
+    fi
+    if [ "$nbret" -eq 252 ]; then
+        LIST_APPLY_BLOCKED=1
+        [ "${cfg1:-0}" -gt 0 ] && list_notify \
+            "$(gettext "Window closed without saving the checkbox changes. Use the Close button to save them.")" \
+            2>/dev/null || :
+    elif { [ "$nbret" -eq 2 ] || [ "$nbret" -eq 3 ]; } && [ "$sync_ok" -ne 1 ]; then
+        LIST_APPLY_BLOCKED=1
+        list_notify \
+            "$(gettext "Could not confirm the checkbox state. No learning changes were applied.")" \
+            2>/dev/null || :
+    fi
     yad_close_code "$nbret"
 } >/dev/null 2>&1
 
@@ -321,7 +550,8 @@ function notebook_2() {
     --dclick-action="$DS/vwr.sh 2" --grid-lines=hor \
     --expand-column=0 --no-headers --ellipsize=end \
     --search-column=1 --regex-search \
-    --column=Name:TEXT --column=@fore@ &
+    --limit=${yad_list_limit:-500} \
+    --column=Name:TEXT --column=NR:HD --column=ID:HD &
     sleep 0.15
     yad --text-info --tabnum=3 --window-icon=idiomind \
     --plug=$KEY \
@@ -429,7 +659,8 @@ function notebook_3() {
     --dclick-action="$DS/vwr.sh 2" \
     --expand-column=0 --no-headers --grid-lines=hor --ellipsize=end \
     --search-column=1 --regex-search \
-    --column=Name:TEXT --column=@fore@ &
+    --limit=${yad_list_limit:-500} \
+    --column=Name:TEXT --column=NR:HD --column=ID:HD &
     sleep 0.15
     yad --text-info --tabnum=2 \
     --text="<small>$(gettext "A space for notes, reminders, or anything you want to write down")</small>" \
@@ -496,6 +727,8 @@ function tpc_view() {
     --tab="  $(gettext "Details")  " \
     --width=530 --height=560 --borders=0 --tab-borders=0 \
     --button="$(gettext "Install")":0 \
+    --button="$(gettext "Close")":1 \
+    --response=1 \
     --print-xid="$DT/nb.xid" &
     local nbid=$!
     for _ in {1..30}; do [ -s "$DT/nb.xid" ] && break; sleep 0.1; done
@@ -523,8 +756,11 @@ function tpc_view() {
     --show-uri --uri-color="#6591AA" \
     --wrap \
     --fontname='vendana 11' --margins=14  &
+    local nbrc
     wait "$nbid"
+    nbrc=$?
     kill "$wdog" 2>/dev/null
+    return "$nbrc"
 } >/dev/null 2>&1
 
 

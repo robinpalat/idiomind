@@ -18,9 +18,33 @@ validate_v2() { check_format_2 "$1"; }
 tpc="${2}"
 dest="${1}"
 
+# Resolve the exported topic from the requested name, never from the active
+# topic left in c.conf. Without this block, exporting a non-active topic
+# produced a package labelled with the requested name but containing the
+# active topic's data.
+case "$tpc" in
+    ''|.|..|*/*)
+        echo "Error: invalid topic name: [$tpc]" >&2
+        exit 1
+        ;;
+esac
+if [ -z "${DM_tl:-}" ] || \
+   [ ! -d "$DM_tl/$tpc" ] || \
+   [ ! -f "$DM_tl/$tpc/.conf/data" ] || \
+   [ ! -f "$DM_tl/$tpc/.conf/tpc" ]; then
+    echo "Error: topic not found or incomplete: [$tpc]" >&2
+    exit 1
+fi
+DM_tlt="$DM_tl/$tpc"
+DC_tlt="$DM_tlt/.conf"
+tpcdb="$DC_tlt/tpc"
+export DM_tlt DC_tlt tpcdb
+
 mkdir -p "$DT/export"
 DT_e="$DT/export"
 pkd="$DT_e/${tpc}.pkd"
+# Never reuse a partial/stale package from a previous export.
+rm -rf "$pkd"
 mkdir -p "$pkd"
 idmnd="$pkd/topic.idmnd"
 
@@ -144,7 +168,12 @@ jesc_raw() {
 jesc_data() {
     jesc_raw "$(jraw "$1")"
 }
-declare -A _seen_trgt=()
+declare -A _seen_key=()
+declare -A _reserved_key=()
+while IFS= read -r _scan_line; do
+    _scan_trgt="$(grep -oP '(?<=trgt\{)[^{}]*(?=\})' <<< "$_scan_line")"
+    [ -n "$_scan_trgt" ] && _reserved_key["$(jraw "$_scan_trgt")"]=1
+done < "$DC_tlt/data"
 hkeys=()
 skipped=0
 
@@ -169,25 +198,32 @@ while read -r _item; do
         export imag=0
         imgr=""
     fi
-    # v2 exige trgt no vacio y src.text no vacio; sin duplicados (la clave
-    # JSON colapsaria y el topic_hash dejaria de coincidir).
+    # v2 exige trgt no vacio y src.text no vacio.
     if [ -z "$trgt" ] || [ -z "$srce" ]; then skipped=$((skipped+1)); unset imgr; continue; fi
-    if [ -n "${_seen_trgt["$trgt"]+x}" ]; then skipped=$((skipped+1)); unset imgr; continue; fi
-    _seen_trgt["$trgt"]=1
+    _key="$(jraw "$trgt")"
+    if [ -n "${_seen_key["$_key"]+x}" ]; then
+        _n=1
+        while [ -n "${_seen_key["idmnd_dup_${_n}"]+x}" ] || [ -n "${_reserved_key["idmnd_dup_${_n}"]+x}" ]; do
+            _n=$((_n + 1))
+        done
+        _key="idmnd_dup_${_n}"
+    fi
+    _seen_key["$_key"]=1
+    jkey="$(jesc_data "$_key")"
     jt="$(jesc_data "$trgt")"; js="$(jesc_data "$srce")"; jw="$(jesc_data "$wrds")"
     je="$(jesc_data "$exmp")"; jd="$(jesc_data "$defn")"; jn="$(jesc_data "$note")"
     jg="$(jesc_data "$grmr")"; jtags="$(jesc_data "$tags")"; jm="$(jesc_data "$mark")"
     jr="$(jesc_data "$refr")"; ji="$(jesc_data "$imag")"; jir="$(jesc_data "$imgr")"
     jl="$(jesc_data "$link")"; jc="$(jesc_data "$cdid")"; jy="$(jesc_data "$type")"
-    echo -en "\"${jt}\":{\"trgt\":\"${jt}\",\"src\":{\"${slng_code}\":{\"text\":\"${js}\",\"wrds\":\"${jw}\"}},\"exmp\":\"${je}\",\"defn\":\"${jd}\",\"note\":\"${jn}\",\"grmr\":\"${jg}\",\"tags\":\"${jtags}\",\"mark\":\"${jm}\",\"refr\":\"${jr}\",\"imag\":\"${ji}\",\"imgr\":\"${jir}\",\"link\":\"${jl}\",\"cdid\":\"${jc}\",\"type\":\"${jy}\"}," >> "${idmnd}"
-    hkeys+=("$(jraw "$trgt")")
+    echo -en "\"${jkey}\":{\"trgt\":\"${jt}\",\"src\":{\"${slng_code}\":{\"text\":\"${js}\",\"wrds\":\"${jw}\"}},\"exmp\":\"${je}\",\"defn\":\"${jd}\",\"note\":\"${jn}\",\"grmr\":\"${jg}\",\"tags\":\"${jtags}\",\"mark\":\"${jm}\",\"refr\":\"${jr}\",\"imag\":\"${ji}\",\"imgr\":\"${jir}\",\"link\":\"${jl}\",\"cdid\":\"${jc}\",\"type\":\"${jy}\"}," >> "${idmnd}"
+    hkeys+=("$_key")
     unset imgr
 done < <(sed 's|"|\\"|g' < "${DC_tlt}/data")
 if [ ${#hkeys[@]} -eq 0 ]; then
     echo "Error: no exportable items" >&2
     cleanups "$pkd" "$DT_e"; exit 1
 fi
-[ "$skipped" -gt 0 ] && echo "warning: $skipped item(s) skipped (empty source or duplicated)" >&2
+[ "$skipped" -gt 0 ] && echo "warning: $skipped item(s) skipped (empty source or invalid key)" >&2
 
 ### package multimedia inside the portable package
 if [ "$media" = 1 ]; then
@@ -197,6 +233,7 @@ if [ "$media" = 1 ]; then
         "$pkd/audio/shared"
 
     ### images referenced by items
+    declare -A _media_seen=()
     while read -r _item; do
         get_item "${_item}"
 
@@ -205,10 +242,13 @@ if [ "$media" = 1 ]; then
             #   Instalada: $DM_tls/images/<palabra>-<imag>.jpg
             #   Paquete:   images/topic/<palabra>.jpg
             _w="${imgr:-${trgt,,}}"
+            _media_seen["$trgt"]=$(( ${_media_seen["$trgt"]:-0} + 1 ))
+            _media_suffix=""
+            [ "${_media_seen["$trgt"]}" -gt 1 ] && _media_suffix="-${imag}"
             if [ -n "$imag" ] && [ "$imag" != "0" ] && \
                [ -f "$DM_tls/images/${_w}-${imag}.jpg" ]; then
                 cp -f "$DM_tls/images/${_w}-${imag}.jpg" \
-                    "$pkd/images/topic/${_w}.jpg"
+                    "$pkd/images/topic/${_w}${_media_suffix}.jpg"
             fi
         fi
     done < "$DC_tlt/data"
@@ -268,9 +308,36 @@ echo -e "${head}" >> "${idmnd}"
 validate_v2 "${idmnd}" >/dev/null 2>&1 || { echo "Error: generated file failed v2 validation" >&2; cleanups "$pkd" "$DT_e"; exit 1; }
 
 ### create the portable single-file package (a ZIP with .idmnd extension)
-rm -f "$dest".idmnd
+dest_abs="$dest"
+case "$dest_abs" in
+    /*) ;;
+    *) dest_abs="$(pwd)/$dest_abs" ;;
+esac
+dest_dir="$(dirname "$dest_abs")"
+tmpzip="${dest_abs}.idmnd.tmp.$$"
+[ -d "$dest_dir" ] || { echo "Error: destination directory not found: [$dest_dir]" >&2; cleanups "$pkd" "$DT_e"; exit 1; }
+rm -f "$tmpzip"
+trap 'rm -f "${tmpzip:-}"' EXIT HUP INT TERM
 cd "$pkd"
-zip -qr "$dest.idmnd" .
+if ! zip -qr "$tmpzip" .; then
+    echo "Error: failed to create package" >&2
+    rm -f "$tmpzip"
+    cleanups "$pkd" "$DT_e"
+    exit 1
+fi
+if ! unzip -tqq "$tmpzip" >/dev/null 2>&1; then
+    echo "Error: generated package is corrupt" >&2
+    rm -f "$tmpzip"
+    cleanups "$pkd" "$DT_e"
+    exit 1
+fi
+mv -f "$tmpzip" "$dest_abs.idmnd" || {
+    echo "Error: failed to publish package" >&2
+    rm -f "$tmpzip"
+    cleanups "$pkd" "$DT_e"
+    exit 1
+}
+tmpzip=""
 
 cleanups "$pkd" "$DT_e"
 exit 0

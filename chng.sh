@@ -65,10 +65,10 @@ if [[ ${1} = 0 ]]; then
                     if declare -F play_present_update_staged >/dev/null 2>&1 && [ "${type:-}" = 1 ]; then
                         # Palabra: TARGET inmediato y SOURCE a los 1,5 s.
                         # El bloque de audio siguiente no se altera ni se espera.
-                        play_present_update_staged "${trgt}" "${srce}" "${icon:-}"
+                        play_present_update_staged "${trgt}" "${srce}" "${icon:-}" "${grmr:-}"
                     else
                         # Oracion: TARGET y SOURCE simultaneos.
-                        declare -F play_present_update >/dev/null 2>&1 && play_present_update "${trgt}" "${srce}" "${icon:-}"
+                        declare -F play_present_update >/dev/null 2>&1 && play_present_update "${trgt}" "${srce}" "${icon:-}" "" "${grmr:-}"
                     fi ;;
                 osd)     notify-send -i "${icon}" "${trgt}" "${srce}" -t $((4000+${pause_osd}000)) & ;;
                 none)    ;;
@@ -109,6 +109,7 @@ if [[ ${1} = 0 ]]; then
             type="$(grep -oP '(?<=type{).*(?=})' <<<"${_item}")"
             export trgt="$(grep -oP '(?<=trgt{).*(?=})' <<<"${_item}")"
             srce="$(grep -oP '(?<=srce{).*(?=})' <<<"${_item}")"
+            grmr="$(grep -oP '(?<=grmr{).*(?=})' <<<"${_item}")"
             id="$(grep -oP '(?<=cdid{).*(?=})' <<<"${_item}")"
             # Imagen de la nota.
             #  - Oracion (type 2): imagen propia del topic (topic/images/).

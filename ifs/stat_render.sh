@@ -68,41 +68,8 @@ _st_max() {
     ((max==0)) && max=1
     printf '%s' "$max"
 }
-# Stacked bar: green represents Learned, celeste represents Reviewing.
-_st_stacked_bar() {
-    local label="$1" learned="$2" reviewing="$3" max="$4" unit="${5:-}"
-    local width=24 total filled learned_fill reviewing_fill empty pct label_width=21 len
-    [[ "$learned" =~ ^[0-9]+$ ]] || learned=0
-    [[ "$reviewing" =~ ^[0-9]+$ ]] || reviewing=0
-    [[ "$max" =~ ^[0-9]+$ ]] || max=0
-    total=$((learned + reviewing))
-    filled=0; learned_fill=0; reviewing_fill=0; pct=0
-    if ((max > 0)); then
-        filled=$((total * width / max))
-        pct=$((total * 100 / max))
-    fi
-    ((filled > width)) && filled=$width
-    if ((total > 0)); then
-        learned_fill=$((filled * learned / total))
-        reviewing_fill=$((filled - learned_fill))
-    fi
-    empty=$((width - filled))
-    printf '  %s' "$label"
-    len=$(printf '%s' "$label" | LC_ALL=C.UTF-8 wc -m)
-    (( len < label_width )) && printf '%*s' $(( label_width - len )) ''
-    printf ' '
-    printf '%s' "$_ST_GREEN"
-    printf '%*s' "$learned_fill" '' | sed 's/ /█/g'
-    printf '%s' "$_ST_BLUE"
-    printf '%*s' "$reviewing_fill" '' | sed 's/ /█/g'
-    printf '%s' "$_ST_GRAY"
-    printf '%*s' "$empty" '' | sed 's/ /░/g'
-    printf '%s' "$_ST_RESET"
-    printf ' %5s' "$total"
-    [[ -n "$unit" ]] && printf ' %s' "$unit"
-    printf '  %3d%%\n' "$pct"
-}
 _st_arr() { sed -n "s/.*\"$2\":\[\([^]]*\)\].*/\1/p" <<< "$1" | head -n1 | tr -d '"'; }
+_st_val() { sed -n "s/.*\"$2\":\([0-9][0-9]*\).*/\1/p" <<< "$1" | head -n1; }
 # Month abbreviation: always extract the English form (stable gettext
 # msgid), then translate it through the idiomind catalog.
 _st_month_label() {
@@ -111,18 +78,20 @@ _st_month_label() {
     [[ -n "$lbl" ]] && gettext "$lbl" || printf '%02d' "$m"
 }
 # Week label stored in the log DB as e.g. "Jun15" (English %b + day).
-# Translate the month part; keep the numeric day as-is.
+# Translate the month part; keep the numeric day with a space separator.
 _st_week_label() {
     local s="$1"
     if [[ "$s" =~ ^([A-Za-z]{3})([0-9]{2})$ ]]; then
-        printf '%s%s' "$(gettext "${BASH_REMATCH[1]}")" "${BASH_REMATCH[2]}"
+        printf '%s %s' "$(gettext "${BASH_REMATCH[1]}")" "${BASH_REMATCH[2]}"
     else
         printf '%s' "$s"
     fi
 }
-# Display a stored Monday label (e.g. Oct05) as a localized Monday–Sunday range.
-_st_week_range() {
-    local s="$1" mon day year start end end_mon start_day end_day start_label end_label
+# Compact Monday–Sunday span for Notes Activity headings:
+#   Jun08 → "Jun 08–14"   Jun29 → "Jun 29–Jul 05"   Dec30 → "Dec 30–Jan 05"
+# Same boundaries and year heuristic as _st_week_range (label = Monday).
+_st_week_span() {
+    local s="$1" mon day year start end start_mon end_mon
     [[ "$s" =~ ^([A-Za-z]{3})([0-9]{2})$ ]] || { printf '%s' "$(_st_week_label "$s")"; return; }
     mon="${BASH_REMATCH[1]}"
     day="${BASH_REMATCH[2]}"
@@ -140,13 +109,48 @@ _st_week_range() {
         }
     fi
     end=$(date -d "$start +6 days" +%F)
-    start_day=$(date -d "$start" +%-d)
-    end_day=$(date -d "$end" +%-d)
-    start_label="$(_st_month_label "$(date -d "$start" +%Y)" "$(date -d "$start" +%-m)")"
-    end_label="$(_st_month_label "$(date -d "$end" +%Y)" "$(date -d "$end" +%-m)")"
-    # Always include the month beside both day numbers so every weekly
-    # label has the same structure and occupies a predictable width.
-    printf '%s %s – %s %s' "$start_day" "$start_label" "$end_day" "$end_label"
+    start_mon="$(_st_month_label "$(date -d "$start" +%Y)" "$(date -d "$start" +%-m)")"
+    end_mon="$(_st_month_label "$(date -d "$end" +%Y)" "$(date -d "$end" +%-m)")"
+    if [ "$start_mon" = "$end_mon" ]; then
+        printf '%s %02d–%02d' "$start_mon" \
+            "$(date -d "$start" +%-d)" "$(date -d "$end" +%-d)"
+    else
+        printf '%s %02d–%s %02d' "$start_mon" \
+            "$(date -d "$start" +%-d)" "$end_mon" "$(date -d "$end" +%-d)"
+    fi
+}
+# Display a stored Monday label (e.g. Oct05) as a compact localized range:
+#   same month  → "05–11 Oct"    cross month → "29 Jun–05 Jul"
+# Same boundaries and year heuristic as before (label = Monday, end = +6 days).
+_st_week_range() {
+    local s="$1" mon day year start end start_mon end_mon
+    [[ "$s" =~ ^([A-Za-z]{3})([0-9]{2})$ ]] || { printf '%s' "$(_st_week_label "$s")"; return; }
+    mon="${BASH_REMATCH[1]}"
+    day="${BASH_REMATCH[2]}"
+    year=$(date +%Y)
+    start=$(LC_TIME=C date -d "$mon $day $year" +%F 2>/dev/null) || {
+        printf '%s' "$(_st_week_label "$s")"
+        return
+    }
+    # Labels from late December may refer to the previous year when viewed in January.
+    if [[ "$start" > "$(date -d '+7 days' +%F)" ]]; then
+        year=$((year - 1))
+        start=$(LC_TIME=C date -d "$mon $day $year" +%F 2>/dev/null) || {
+            printf '%s' "$(_st_week_label "$s")"
+            return
+        }
+    fi
+    end=$(date -d "$start +6 days" +%F)
+    start_mon="$(_st_month_label "$(date -d "$start" +%Y)" "$(date -d "$start" +%-m)")"
+    end_mon="$(_st_month_label "$(date -d "$end" +%Y)" "$(date -d "$end" +%-m)")"
+    if [ "$start_mon" = "$end_mon" ]; then
+        printf '%02d–%02d %s' \
+            "$(date -d "$start" +%-d)" "$(date -d "$end" +%-d)" "$start_mon"
+    else
+        printf '%02d %s–%02d %s' \
+            "$(date -d "$start" +%-d)" "$start_mon" \
+            "$(date -d "$end" +%-d)" "$end_mon"
+    fi
 }
 
 # Stacked weekly bar for the activity screen: one bar per week, green for
@@ -176,9 +180,14 @@ _st_week_stacked_bar() {
     empty=$((width - filled))
 
     label_len=$(printf '%s' "$week_label" | LC_ALL=C.UTF-8 wc -m)
-    printf '  %s' "$week_label"
-    (( label_len < 20 )) && printf '%*s' "$((20 - label_len))" ''
-    printf '  '
+    # Encabezado semanal: bold+cyan (mismo estilo que el resto de Statistics).
+    # Campo de etiqueta fijo (20 cols de ancho visible) para que la barra
+    # arranque siempre en la misma columna aunque el rango sea más largo.
+    printf '  %s%s%s' "$_ST_BOLD" "$_ST_CYAN" "$week_label"
+    if (( label_len < 20 )); then
+        printf '%*s' "$((20 - label_len))" ''
+    fi
+    printf '%s  ' "$_ST_RESET"
 
     # Two rows of full blocks form one continuous, thicker stacked bar.
     # Green = passed; dark gray = practiced but not passed; hatch = no activity.
@@ -203,7 +212,7 @@ _st_week_stacked_bar() {
 }
 
 stats_terminal_dlg() {
-    local l1 l2 i cur y m yy idx shown key
+    local l1 l2 l3 i cur y m yy idx shown key
     local seq ch mb mx my x navline pre2 pre3 preq c2 c3 cq q_end rows_click
 
     if [[ ! -s "${data:-}" ]]; then
@@ -213,29 +222,33 @@ stats_terminal_dlg() {
     fi
     l1=$(grep -m1 '^data1=' "$data")
     l2=$(grep -m1 '^data2=' "$data")
-    local p1 p1desc p2 p2desc p3 p3desc p3passed p3activity
-    local p1_now p1_trend p_period_m p_period_w p_unit_topics
+    l3=$(grep -m1 '^data3=' "$data")
+    local p1 p2 p3 p3passed p3activity
+    local p1_now p_period_m p_period_w p_unit_topics p_unit_topic
+    local p_dist p1_fresh p1_familiar p1_mastered
     local nav_topics nav_words nav_activity nav_quit nav_scroll
     local -a p1labels p2labels t0 t1 t2 t3 t4 wk w0 w1 w2 w3 w4 w5 w6
 
     p1="$(gettext "Topics status")"
-    p1desc="$(gettext "Each bar shows how many topics are in each state. Monthly comparison shows how your learning library changes.")"
     p1labels=("$(gettext "Learning")" "$(gettext "Learned")" "$(gettext "Reviewing")" \
               "$(gettext "Review reminder")" "$(gettext "Inactive")")
-    p1_now="$(gettext "Current month distribution")"
-    p1_trend="  $(gettext "Learned") + $(gettext "Reviewing")"
+    p1_now="$(gettext "Current status")"
     p_period_m="$(gettext "Monthly register · last 5 months")"
     p_unit_topics="$(gettext "topics")"
+    p_unit_topic="$(gettext "topic")"
 
-    p2="$(gettext "Word activity")"
-    p2desc="$(gettext "Values count word records in each category for that week. They describe recorded activity, not a direct measure of mastery.")"
+    p_dist="$(gettext "Spaced repetition stages")"
+    p1_fresh="$(_st_val "$l3" fresh)"; [[ "$p1_fresh" =~ ^[0-9]+$ ]] || p1_fresh=0
+    p1_familiar="$(_st_val "$l3" familiar)"; [[ "$p1_familiar" =~ ^[0-9]+$ ]] || p1_familiar=0
+    p1_mastered="$(_st_val "$l3" mastered)"; [[ "$p1_mastered" =~ ^[0-9]+$ ]] || p1_mastered=0
+
+    p2="$(gettext "Notes activity")"
 
     p2labels=("$(gettext "New")" "$(gettext "Learning")" "$(gettext "Forgotten")" \
               "$(gettext "Difficult")" "$(gettext "Reviewed")")
     p_period_w="$(gettext "Weekly report · last 5 weeks")"
 
     p3="$(gettext "Practice activity")"
-    p3desc="$(gettext "Compares tests passed with tests practiced each week. The number of tests practiced alone does not indicate language mastery.")"
     p3passed="$(gettext "Tests passed")"
     p3activity="$(gettext "Tests practiced")"
 
@@ -259,7 +272,7 @@ stats_terminal_dlg() {
     IFS=',' read -r -a w5 <<< "$(_st_arr "$l2" f5)"
     IFS=',' read -r -a w6 <<< "$(_st_arr "$l2" f6)"
 
-    local tmp off rows view_h total max_off k rest quit=0
+    local tmp off rows view_h total max_off k rest quit=0 rendered_n pad_i
     local -a lines
     tmp=$(mktemp 2>/dev/null) || tmp="/tmp/.idiomind_stats_view.$$"
     trap '_st_leave; rm -f "$tmp"; exit 130' INT TERM HUP
@@ -272,44 +285,42 @@ stats_terminal_dlg() {
       {
       case "$key" in
         1)
+          # Upper chart: original current-month topic status distribution.
+          cur=$(date +%m)
+          idx=$((10#$cur - 1))
+          local -a now=("${t0[idx]:-0}" "${t1[idx]:-0}" "${t2[idx]:-0}" "${t3[idx]:-0}" "${t4[idx]:-0}")
+          local max_now c bar_max p1_fresh_c p1_familiar_c p1_mastered_c
+          local now_total u
+          max_now=$(_st_max "${now[@]}")
+          now_total=$((now[0] + now[1] + now[2] + now[3] + now[4]))
           _st_header 1 "$p1" "$p_period_m"
-          _st_desc "${p1desc//. /.$'\n'}"
-          cur=$(date +%m); y=$(date +%Y); local -a vals names month_totals month_learned month_reviewing; local max=1
-          for i in 0 1 2 3 4; do
-            m=$((10#$cur - (4-i))); yy=$y
-            if ((m<=0)); then m=$((m+12)); yy=$((yy-1)); fi
-            idx=$((m-1)); names[i]="$(_st_month_label "$yy" "$m")"
-            vals[i]="${t0[idx]:-0},${t1[idx]:-0},${t2[idx]:-0},${t3[idx]:-0},${t4[idx]:-0}"
-          done
-          # Show current month distribution, then a compact monthly total trend.
-          idx=$((10#$cur - 1)); local -a now=("${t0[idx]:-0}" "${t1[idx]:-0}" "${t2[idx]:-0}" "${t3[idx]:-0}" "${t4[idx]:-0}")
-          max=$(_st_max "${now[@]}")
-          printf '%s%s  %s%s\n\n' "$_ST_BOLD" "$_ST_CYAN" "$p1_now" "$_ST_RESET"
+          printf '\n'
+          u=$p_unit_topics; ((now_total == 1)) && u=$p_unit_topic
+          printf '%s%s  %s · %d %s%s\n\n' \
+            "$_ST_BOLD" "$_ST_CYAN" "$p1_now" "$now_total" "$u" "$_ST_RESET"
           for i in 0 1 2 3 4; do
             case "$i" in 0) c=$_ST_AQUA;; 1) c=$_ST_GREEN;; 2) c=$_ST_BLUE;; 3) c=$_ST_ORANGE;; *) c=$_ST_GRAY;; esac
-            _st_bar "${p1labels[i]}" "${now[i]}" "$max" "$c" "$p_unit_topics"
+            u=$p_unit_topics; [ "${now[i]}" = 1 ] && u=$p_unit_topic
+            _st_bar "${p1labels[i]}" "${now[i]}" "$max_now" "$c" "$u"
           done
-          local totals_max=1 total
-          for i in 0 1 2 3 4; do
-            IFS=, read -r a b c d e <<< "${vals[i]}"
-            # The trend represents topics that are learned or being reviewed.
-            month_learned[i]=${b:-0}
-            month_reviewing[i]=${c:-0}
-            total=$(( ${b:-0}+${c:-0} ))
-            month_totals[i]=$total
-            ((total>totals_max)) && totals_max=$total
-          done
-          printf '\n%s%s%s\n' "$_ST_BOLD" "$p1_trend" "$_ST_RESET"
-          printf '  %s█%s %s   %s█%s %s\n' \
-            "$_ST_GREEN" "$_ST_RESET" "$(gettext "Learned")" \
-            "$_ST_BLUE" "$_ST_RESET" "$(gettext "Reviewing")"
-          for i in 0 1 2 3 4; do
-            _st_stacked_bar "${names[i]}" "${month_learned[i]}" "${month_reviewing[i]}" "$totals_max" "$p_unit_topics"
-          done
+
+          # Spaced repetition stages: Fresh/Familiar/Mastered (existing
+          # classification; independent from the operational states above).
+          p1_fresh_c=$_ST_AQUA
+          p1_familiar_c=$_ST_AMBER
+          p1_mastered_c=$_ST_GREEN
+          bar_max=$(_st_max "$p1_fresh" "$p1_familiar" "$p1_mastered")
+          printf '\n'
+          printf '%s%s  %s%s\n\n' "$_ST_BOLD" "$_ST_CYAN" "$p_dist" "$_ST_RESET"
+          u=$p_unit_topics; [ "$p1_fresh" = 1 ] && u=$p_unit_topic
+          _st_bar "$(gettext "Fresh")" "$p1_fresh" "$bar_max" "$p1_fresh_c" "$u"
+          u=$p_unit_topics; [ "$p1_familiar" = 1 ] && u=$p_unit_topic
+          _st_bar "$(gettext "Familiar")" "$p1_familiar" "$bar_max" "$p1_familiar_c" "$u"
+          u=$p_unit_topics; [ "$p1_mastered" = 1 ] && u=$p_unit_topic
+          _st_bar "$(gettext "Mastered")" "$p1_mastered" "$bar_max" "$p1_mastered_c" "$u"
           ;;
         2)
           _st_header 2 "$p2" "$p_period_w"
-          _st_desc "$p2desc"
           local -a latest=(); shown=0
           for ((i=${#wk[@]}-1; i>=0 && shown<5; i--)); do [[ -z "${wk[i]// /}" ]] && continue; latest+=("$i"); ((shown++)); done
           # val0..val4 -> New, Learning, Forgotten, Difficult, Reviewed
@@ -323,7 +334,8 @@ stats_terminal_dlg() {
             done
           done
           for i in "${latest[@]}"; do
-            printf '\n%s%s%s\n' "$_ST_BOLD" "$(_st_week_label "${wk[i]}")" "$_ST_RESET"
+            printf '\n  %s%s%s%s\n' "$_ST_BOLD" "$_ST_CYAN" \
+              "$(_st_week_span "${wk[i]}")" "$_ST_RESET"
             for j in 0 1 2 3 4; do
               case "$j" in 0) v=${w0[i]:-0};; 1) v=${w1[i]:-0};; 2) v=${w2[i]:-0};; 3) v=${w3[i]:-0};; 4) v=${w4[i]:-0};; esac
               _st_bar "${p2labels[j]}" "$v" "$gmax" "${colors[j]}"
@@ -332,10 +344,13 @@ stats_terminal_dlg() {
           ;;
         3)
           _st_header 3 "$p3" "$p_period_w"
-          _st_desc "$p3desc"
-          printf '  %s█%s %s   %s█%s %s\n\n' \
-            "$_ST_GREEN" "$_ST_RESET" "$p3passed" \
-            "$_ST_GRAY_DK" "$_ST_RESET" "$p3activity"
+          printf '\n'
+          # Leyenda: indicadores en sus colores, texto atenuado (dim).
+          printf '  %s█%s%s %s%s   %s█%s%s %s%s\n' \
+            "$_ST_GREEN" "$_ST_RESET" "$_ST_DIM" "$p3passed" "$_ST_RESET" \
+            "$_ST_GRAY_DK" "$_ST_RESET" "$_ST_DIM" "$p3activity" "$_ST_RESET"
+          # Una línea en blanco entre la leyenda y el primer bloque semanal.
+          printf '\n'
           shown=0
           local -a activity_weeks=()
           local activity_max=1 a b j
@@ -350,8 +365,11 @@ stats_terminal_dlg() {
           for ((j=0; j<${#activity_weeks[@]}; j++)); do
             i=${activity_weeks[j]}
             a=${w5[i]:-0}; b=${w6[i]:-0}
+            # Una línea en blanco entre bloques consecutivos: cada semana queda
+            # como un área de gráfico independiente (sin fondo gris continuo).
+            # La primera no añade blanco: ya lo aporta la separación de la leyenda.
+            (( j > 0 )) && printf '\n'
             _st_week_stacked_bar "$(_st_week_range "${wk[i]}")" "$a" "$b" "$activity_max"
-            printf '\n'
           done
           ;;
       esac
@@ -361,7 +379,7 @@ stats_terminal_dlg() {
 
       while :; do
         rows=$(tput lines 2>/dev/null); [[ "$rows" =~ ^[0-9]+$ ]] || rows=24
-        view_h=$((rows-3)); ((view_h<5)) && view_h=5   # reserve: rule + nav + prompt
+        view_h=$((rows-3)); ((view_h<5)) && view_h=5   # reserve: rule + nav
         total=${#lines[@]}
         max_off=$((total-view_h)); ((max_off<0)) && max_off=0
         ((off>max_off)) && off=$max_off
@@ -369,13 +387,28 @@ stats_terminal_dlg() {
 
         printf '\033[H\033[2J'
         printf '%s\n' "${lines[@]:off:view_h}"
+        # Mantener la barra de navegación anclada abajo: el clic de ratón se
+        # interpreta contra la última fila (rows-1).
+        rendered_n=${#lines[@]}
+        [ "$rendered_n" -gt "$view_h" ] && rendered_n=$view_h
+        for ((pad_i=rendered_n; pad_i<view_h; pad_i++)); do printf '\n'; done
         _st_rule
-        printf '  [1] %s   [2] %s   [3] %s   [q] %s' \
-          "$nav_topics" "$nav_words" "$nav_activity" "$nav_quit"
-        ((max_off>0)) && printf '   %s[↑↓] %s %d-%d/%d%s' "$_ST_DIM" "$nav_scroll" \
-          $((off+1)) $((off+view_h>total ? total : off+view_h)) "$total" "$_ST_RESET"
-        printf '\n'
-        read -r -s -n 1 -p '  > ' k || { quit=1; break; }
+        # Navegación en tono apagado (dim); la página activa se resalta en
+        # bold+cyan. El reset tras cada activa re-aplica dim para el resto.
+        printf '  %s' "$_ST_DIM"
+        printf '[1] '; [ "$key" = 1 ] && printf '%s%s' "$_ST_BOLD" "$_ST_CYAN"
+        printf '%s' "$nav_topics"; [ "$key" = 1 ] && printf '%s%s' "$_ST_RESET" "$_ST_DIM"
+        printf '   [2] '; [ "$key" = 2 ] && printf '%s%s' "$_ST_BOLD" "$_ST_CYAN"
+        printf '%s' "$nav_words"; [ "$key" = 2 ] && printf '%s%s' "$_ST_RESET" "$_ST_DIM"
+        printf '   [3] '; [ "$key" = 3 ] && printf '%s%s' "$_ST_BOLD" "$_ST_CYAN"
+        printf '%s' "$nav_activity"; [ "$key" = 3 ] && printf '%s%s' "$_ST_RESET" "$_ST_DIM"
+        printf '   [q] %s' "$nav_quit"
+        ((max_off>0)) && printf '   [↑↓] %s %d-%d/%d' "$nav_scroll" \
+          $((off+1)) $((off+view_h>total ? total : off+view_h)) "$total"
+        printf '%s\n' "$_ST_RESET"
+        # Sin prompt: read -p escribía "  > " bajo el pie y dejaba texto
+        # residual fuera del área de contenido. La lectura es la misma.
+        read -r -s -n 1 k || { quit=1; break; }
 
         if [[ "$k" == $'\033' ]]; then
           read -r -s -n 2 -t 0.05 rest

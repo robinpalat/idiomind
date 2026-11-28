@@ -35,6 +35,7 @@ function gui_edit_word() {
     --field="$(gettext "Audio")":FL "${audf}" \
     --field="$(gettext "Mark")":CHK "$mark" \
     --field="$(gettext "Note")":TXT "${note}" \
+    --field="$(gettext "Change viewer")":CHK FALSE \
     --button="$(gettext "Image")":"${cmd_image}" \
     --button="$(gettext "Delete")":"${cmd_delete}" \
     --button="!audio-volume-high!$(gettext "Listen")":"${cmd_play}" \

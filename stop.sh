@@ -18,6 +18,11 @@ on_quit() {
     kill -9 $(pgrep -f "yad --text-info ") &
     kill -9 $(pgrep -f "yad --form ") &
     kill -9 $(pgrep -f "yad --notebook ") & fi
+    # FIFOs y estado efímero de la lista viva: sin esto quedaban restos
+    # .yad_list_print_* y list_*.fifo/.ids tras cerrar Idiomind.
+    rm -f "$DT"/list_*.fifo "$DT"/list_*.ids "$DT"/.yad_list_print_* "$DT"/nb.xid 2>/dev/null
+    find "$DT" -maxdepth 1 -type f -name 'ylp_*.err' -mtime +1 \
+        -delete 2>/dev/null
     [ -e "$DT/tray.pid" ] && rm -f "$DT/tray.pid"
     if [ -e $DT/clipw ]; then
         kill "$(< $DT/clipw)"; rm -f $DT/clipw; fi

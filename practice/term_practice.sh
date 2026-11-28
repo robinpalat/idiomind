@@ -436,15 +436,23 @@ _tp_counters_text() {
         tail="${TP_D}"
     fi
     _tp_header_counts
-    local ck cd
+    local ck cd know="${TP_HK}" base new
     case "${step:-1}" in
         1) ck=$'\033[1;32m'; cd=$'\033[1;33m' ;;
         2) ck=$'\033[1;33m'; cd=$'\033[1;31m' ;;
         3) ck=$'\033[1;31m'; cd=$'\033[1;31m' ;;
         *) ck=$'\033[1;32m'; cd=$'\033[1;33m' ;;
     esac
+    # En R1 el contador muestra acumulado persistente + nuevas de la sesión.
+    # En R2/R3 se mantiene el indicador propio de la ronda.
+    if [ "${step:-1}" = 1 ] && [ -n "${active_practice:-}" ] && \
+       declare -F practice_session_r1_base >/dev/null 2>&1; then
+        base="$(practice_session_r1_base "${dir_practice:-$PWD}" "${active_practice}")"
+        new="$(practice_session_r1_new_count "${dir_practice:-$PWD}")"
+        know="${base} + ${new}"
+    fi
     printf '%s%s%s   %s%s%s   %s%s%s' \
-        "$ck" "$(gettext "I know it"): ${TP_HK}" "${TP_RST}" \
+        "$ck" "$(gettext "I know it"): ${know}" "${TP_RST}" \
         "$cd" "$(gettext "I don't know it"): ${TP_HD}" "${TP_RST}" \
         "${TP_D}" "$(gettext "Left"): ${TP_HL}" "$tail"
 }

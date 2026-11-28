@@ -34,11 +34,16 @@ source "${ctx}"
 source /usr/share/idiomind/default/c.conf
 [ -r "$DS/ifs/cmns.sh" ] && source "$DS/ifs/cmns.sh"
 [ -r "$DS/gui/vwr_term.sh" ] && source "$DS/gui/vwr_term.sh"
+[ -r "$DS/ifs/grmr.sh" ] && source "$DS/ifs/grmr.sh"
 
 tpc="${VWR_TPC}"; tpcdb="${VWR_TPCDB}"; DC_tlt="${VWR_DC_TLT}"
 export tpc tpcdb DC_tlt
 
 POS="${VWR_POS}"; LIST="${VWR_LIST}"; KIND="${VWR_KIND}"; SEL=0
+VWR_GRAMMAR_ACTIVE=0
+VWR_GRAMMAR_STYLES=()
+VWR_GRAMMAR_RENDER_STYLES=()
+VWR_GRAMMAR_INDEX=0
 VIEW=sentence      # vista de oración (por defecto) o de lista de palabras
 SCROLL=0           # compatibilidad con la navegación existente
 HSCROLL=0          # primer bloque horizontal visible en la lista
@@ -96,21 +101,24 @@ vwr_word_color() {
     done
 }
 
-# Pinta una palabra con su color; $2 = estilo base ("1;" = negrita).
+# Pinta una palabra con su color; $2 = estilo base, $3 = color GRMR (SGR).
+# El color de práctica tiene prioridad; si no existe, se usa el gramatical.
 vwr_paint_word() {
-    local t="$1" st="${2:-}" c
+    local t="$1" st="${2:-}" gs="${3:-}" c
     c="$(vwr_word_color "$t")"
-    # Sin color, el prefijo "1;" daria "[1;m" = SGR 1 + SGR 0 (reset), perdiendo
-    # la negrita; se recorta el ';' final. Con color se mantiene "1;38;2;...".
-    if [ -z "$c" ]; then
-        st="${st%;}"
-    fi
     if [ -n "$c" ]; then
         printf '%s[%s%sm%s%s[0m' "$E" "$st" "$c" "$t" "$E"
-    elif [ -n "$st" ]; then
-        printf '%s[%sm%s%s[0m' "$E" "$st" "$t" "$E"
+    elif [ -n "$gs" ]; then
+        printf '%s[%s%sm%s%s[0m' "$E" "$st" "$gs" "$t" "$E"
     else
-        printf '%s' "$t"
+        # Sin color, el prefijo "1;" daria "[1;m" = SGR 1 + SGR 0 (reset),
+        # perdiendo la negrita; se recorta el ';' final.
+        st="${st%;}"
+        if [ -n "$st" ]; then
+            printf '%s[%sm%s%s[0m' "$E" "$st" "$t" "$E"
+        else
+            printf '%s' "$t"
+        fi
     fi
 }
 
@@ -123,6 +131,34 @@ vwr_paint_words() {  # $1 texto $2 estilo base
     read -ra toks <<< "$text"
     for tok in "${toks[@]}"; do
         out+="$(vwr_paint_word "$tok" "$st") "
+    done
+    printf '%s' "$out"
+}
+
+# Convierte un HEX del catálogo GRMR a parámetros SGR para vwr_paint_word.
+# La conversión de color vive en ifs/grmr.sh (grmr_hex_ansi); aquí solo se
+# extrae la parte interior de la secuencia completa.
+vwr_grammar_sgr() {
+    local seq
+    seq="$(grmr_hex_ansi "${1:-}")" || return 1
+    seq="${seq#*[}"
+    seq="${seq%m}"
+    printf '%s' "$seq"
+}
+
+# Variante con estilos GRMR alineados por token. $3 = índice inicial.
+vwr_paint_words_grammar() {
+    local text="$1" st="${2:-}" idx="${3:-0}" tok hex gs out=""
+    local -a toks
+    read -ra toks <<< "$text"
+    for tok in "${toks[@]}"; do
+        hex="${VWR_GRAMMAR_RENDER_STYLES[$idx]:-}"
+        gs=""
+        if [ -n "$hex" ]; then
+            gs="$(vwr_grammar_sgr "$hex")" || gs=""
+        fi
+        out+="$(vwr_paint_word "$tok" "$st" "$gs") "
+        idx=$((idx + 1))
     done
     printf '%s' "$out"
 }
@@ -356,8 +392,8 @@ push_field() {
 # mismo para la oración y su traducción. Las líneas se marcan con ¦ para que
 # render las imprima sin recentrar.
 push_left_block() {
-    local style="$1" txt="$2" color="${3:-0}" l pad width maxpad
-    local -a blines=()
+    local style="$1" txt="$2" color="${3:-0}" grammar="${4:-0}" l pad width maxpad
+    local -a blines=() ltoks=()
     pad=$(( COLS / 10 )); [ "${pad}" -lt 2 ] && pad=2
     maxpad=$(( (COLS - 1) / 4 )); [ "${maxpad}" -lt 1 ] && maxpad=1
     [ "${pad}" -gt "${maxpad}" ] && pad=${maxpad}
@@ -365,7 +401,13 @@ push_left_block() {
     mapfile -t blines < <(fold -s -w "${width}" <<< "${txt}")
     for l in "${blines[@]}"; do
         if [ "${color}" = 1 ]; then
-            l="$(vwr_paint_words "$l" "$style")"
+            if [ "${grammar}" = 1 ] && [ "${VWR_GRAMMAR_ACTIVE:-0}" = 1 ]; then
+                read -ra ltoks <<< "$l"
+                l="$(vwr_paint_words_grammar "$l" "$style" "$VWR_GRAMMAR_INDEX")"
+                VWR_GRAMMAR_INDEX=$(( VWR_GRAMMAR_INDEX + ${#ltoks[@]} ))
+            else
+                l="$(vwr_paint_words "$l" "$style")"
+            fi
             MA+=("¦$(printf '%*s' "${pad}" '')${l}${E}[0m")
         else
             MA+=("¦$(printf '%*s' "${pad}" '')${E}[${style}m${l}${E}[0m")
@@ -380,12 +422,19 @@ push_left_block() {
 # $1 = separación entre original y traducción (1..2 según espacio).
 build_main() {
     local g="$1" l mp=""
+    # Cada construcción parte de una copia limpia: el array del catálogo no
+    # se muta y el índice pertenece solo a este renderizado.
+    VWR_GRAMMAR_INDEX=0
+    VWR_GRAMMAR_RENDER_STYLES=("${VWR_GRAMMAR_STYLES[@]}")
     # El indicador de marcado va inmediatamente a la izquierda del TARGET.
     [ "${mark}" = TRUE ] && mp="* "
+    if [ "${VWR_GRAMMAR_ACTIVE:-0}" = 1 ] && [ "${mark}" = TRUE ]; then
+        VWR_GRAMMAR_RENDER_STYLES=("" "${VWR_GRAMMAR_RENDER_STYLES[@]}")
+    fi
     MA=()
     if [ "${KIND}" = sentence ]; then
         # Oración: bloque alineado a la izquierda con margen fijo.
-        push_left_block "1;" "$(printf '%s%s' "${mp}" "$(plain "${ORIG}")")" 1
+        push_left_block "1;" "$(printf '%s%s' "${mp}" "$(plain "${ORIG}")")" 1 "${VWR_GRAMMAR_ACTIVE:-0}"
     else
         mapfile -t _a < <(fold -s -w "${FW}" <<< "$(printf '%s%s' "${mp}" "$(plain "${ORIG}")")")
         for l in "${_a[@]}"; do
@@ -495,8 +544,23 @@ render() {
         build_grid
     else
         ORIG="${trgt}"
-        if [ "$(sqlite3 "${cfgdb}" "select gramr from opts;" 2>/dev/null)" = TRUE ]; then
-            ORIG="${grmr}"
+        VWR_GRAMMAR_ACTIVE=0
+        VWR_GRAMMAR_STYLES=()
+        VWR_GRAMMAR_INDEX=0
+        if [ "$(sqlite3 "${cfgdb}" "select gramr from opts;" 2>/dev/null)" = TRUE ] && \
+           [ -n "${grmr}" ] && grmr_language_supported "${tlng:-}"; then
+            local _gtext _gstyles=()
+            local -a _gtokens=()
+            _gtext="$(grmr_display_text "$(plain "${trgt_raw:-${trgt}}")" "$grmr")"
+            mapfile -t _gstyles < <(grmr_token_hex_styles "$_gtext" "$grmr")
+            read -ra _gtokens <<< "$_gtext"
+            if [ -n "$_gtext" ] && [ "${#_gstyles[@]}" -eq "${#_gtokens[@]}" ]; then
+                ORIG="$_gtext"
+                VWR_GRAMMAR_STYLES=("${_gstyles[@]}")
+                VWR_GRAMMAR_ACTIVE=1
+            else
+                ORIG="$(plain "${trgt_raw:-${trgt}}")"
+            fi
         fi
 
         # ---- Vista de lista de palabras (tecla l): cada pareja en una

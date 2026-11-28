@@ -104,13 +104,80 @@ function practice_origin_delete() {
     delete from Learned_pending where note='$n';" >/dev/null 2>&1
 }
 
+# Store a pending intention only for a demonstrably unique Learning target.
+# $1=db $2=note $3=origin [$4=Learning rowid from the caller]
+# An existing pending is never replaced: same origin is idempotent, different
+# origin is a conflict. The schema remains name-keyed; this function cannot
+# represent two pending intentions for homonyms.
+#
+# Result globals:
+#   PRACTICE_PENDING_SET_RESULT  created|identical|conflict|ambiguous|
+#                                not_learning|missing|inconsistent|error
+#   PRACTICE_PENDING_SET_MESSAGE
+# Returns 0 for created/identical, 1 for a preserved/rejected target, 2 for a
+# database error.
 function practice_pending_set() {
-    local db="$1" note="$2" origin="$3" n d
-    [ -n "$db" ] || return 1
+    local db="$1" note="$2" origin="$3" sid="${4:-}" n existing existing_count current current_count _rc
+    PRACTICE_PENDING_SET_RESULT=""
+    PRACTICE_PENDING_SET_MESSAGE=""
+    [ -n "$db" ] && [ -f "$db" ] || {
+        PRACTICE_PENDING_SET_RESULT="error"
+        PRACTICE_PENDING_SET_MESSAGE="topic database is unavailable"
+        return 2
+    }
+    [ -n "$note" ] || {
+        PRACTICE_PENDING_SET_RESULT="missing"
+        PRACTICE_PENDING_SET_MESSAGE="pending note is empty"
+        return 1
+    }
     n="$(practice_sql_escape "$note")"
-    d="$(date +%F)"
-    sqlite3 "$db" "pragma busy_timeout=500;
-    insert or replace into Learned_pending (note,origin,updated) values ('$n','$origin','$d');" >/dev/null 2>&1
+    existing_count="$(sqlite3 "$db" "select count(*) from Learned_pending where note='$n';" 2>/dev/null)"
+    case "${existing_count}" in ''|*[!0-9]*) existing_count=0 ;; esac
+    if [ "$existing_count" -gt 0 ]; then
+        existing="$(sqlite3 "$db" "select origin from Learned_pending where note='$n';" 2>/dev/null)"
+        if [ "$existing" = "$origin" ]; then
+            PRACTICE_PENDING_SET_RESULT="identical"
+            return 0
+        fi
+        PRACTICE_PENDING_SET_RESULT="conflict"
+        PRACTICE_PENDING_SET_MESSAGE="an existing pending with origin '$existing' was preserved"
+        printf 'practice_pending_set: conflict (%s): %s\n' "$note" "$PRACTICE_PENDING_SET_MESSAGE" >&2
+        return 1
+    fi
+
+    practice_pending_target "$db" "$note" "${sid:-}"
+    _rc=$?
+    if [ "$_rc" -ne 0 ] || [ "$PRACTICE_PENDING_TARGET_STATUS" != "ok" ]; then
+        PRACTICE_PENDING_SET_RESULT="${PRACTICE_PENDING_TARGET_STATUS:-error}"
+        PRACTICE_PENDING_SET_MESSAGE="${PRACTICE_PENDING_TARGET_MESSAGE:-pending target is not demonstrably unique}"
+        printf 'practice_pending_set: %s (%s): %s\n' "$PRACTICE_PENDING_SET_RESULT" "$note" "$PRACTICE_PENDING_SET_MESSAGE" >&2
+        return 1
+    fi
+
+    sqlite3 "$db" "pragma busy_timeout=500; insert or ignore into Learned_pending (note,origin,updated) values ('$n','$origin','$(date +%F)');" >/dev/null 2>&1
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then
+        PRACTICE_PENDING_SET_RESULT="error"
+        PRACTICE_PENDING_SET_MESSAGE="could not store pending"
+        printf 'practice_pending_set: error (%s): %s\n' "$note" "$PRACTICE_PENDING_SET_MESSAGE" >&2
+        return 2
+    fi
+    # Re-read to detect a concurrent insertion. No UPDATE/replace is used.
+    current_count="$(sqlite3 "$db" "select count(*) from Learned_pending where note='$n';" 2>/dev/null)"
+    case "${current_count}" in ''|*[!0-9]*) current_count=0 ;; esac
+    current="$(sqlite3 "$db" "select origin from Learned_pending where note='$n';" 2>/dev/null)"
+    if [ "$current_count" -gt 0 ] && [ "$current" = "$origin" ]; then
+        PRACTICE_PENDING_SET_RESULT="created"
+        return 0
+    elif [ "$current_count" -gt 0 ]; then
+        PRACTICE_PENDING_SET_RESULT="conflict"
+        PRACTICE_PENDING_SET_MESSAGE="a concurrent pending with origin '$current' was preserved"
+        printf 'practice_pending_set: conflict (%s): %s\n' "$note" "$PRACTICE_PENDING_SET_MESSAGE" >&2
+        return 1
+    fi
+    PRACTICE_PENDING_SET_RESULT="error"
+    PRACTICE_PENDING_SET_MESSAGE="pending was not stored"
+    return 2
 }
 
 function practice_pending_get() {
@@ -127,11 +194,173 @@ function practice_pending_delete() {
     sqlite3 "$db" "pragma busy_timeout=500; delete from Learned_pending where note='$n';" >/dev/null 2>&1
 }
 
-# Consume pending manual/auto intentions exactly once. The caller must ensure
-# no other topic session is active (ps_lk absent).
+# Resolve the only safe pending target in the current name-keyed model.
+# Sets:
+#   PRACTICE_PENDING_TARGET_STATUS   ok|ambiguous|not_learning|missing|inconsistent
+#   PRACTICE_PENDING_TARGET_MESSAGE  human-readable reason
+#   PRACTICE_PENDING_TARGET_SID/DID  only when status=ok
+# Optional $3 is a caller-provided Learning rowid; it is validated, never
+# trusted blindly. No function mutates the database.
+function practice_pending_target() {
+    local db="$1" note="$2" sid="${3:-}"
+    local _conf _data _lcount _rcount _idrc _linerc _schema _line_pos _line_text
+    local _has_identity=0 _has_line=0
+    PRACTICE_PENDING_TARGET_STATUS=""
+    PRACTICE_PENDING_TARGET_MESSAGE=""
+    PRACTICE_PENDING_TARGET_SID=""
+    PRACTICE_PENDING_TARGET_DID=""
+    [ -n "$db" ] && [ -f "$db" ] && [ -n "$note" ] || {
+        PRACTICE_PENDING_TARGET_STATUS="missing"
+        PRACTICE_PENDING_TARGET_MESSAGE="pending has no matching occurrence"
+        return 1
+    }
+    _conf="$(dirname "$db")"
+    _data="$_conf/data"
+    local DC_tlt="$_conf"
+    local NOTE_IDENTITY_STATUS NOTE_DATA_LINE_STATUS
+    declare -F note_data_rowid >/dev/null 2>&1 && _has_identity=1
+    declare -F note_data_line_from_rowid >/dev/null 2>&1 && _has_line=1
+    _schema="$(sqlite3 "$db" "select count(*) from pragma_table_info('Data') where name in ('srce','exmp','defn','note','wrds','grmr','tags','mark','refr','imag','link','cdid','type');" 2>/dev/null)"
+    [ "${_schema:-0}" = 13 ] || _schema=0
+
+    local _n="${note//\'/\'\'}"
+    _lcount="$(sqlite3 "$db" "select count(*) from learning where list='$_n';" 2>/dev/null)"
+    _rcount="$(sqlite3 "$db" "select count(*) from learnt where list='$_n';" 2>/dev/null)"
+    case "${_lcount}" in ''|*[!0-9]*) _lcount=0 ;; esac
+    case "${_rcount}" in ''|*[!0-9]*) _rcount=0 ;; esac
+    if [ "$_lcount" -eq 0 ] && [ "$_rcount" -eq 0 ]; then
+        PRACTICE_PENDING_TARGET_STATUS="missing"
+        PRACTICE_PENDING_TARGET_MESSAGE="pending has no matching occurrence"
+        return 1
+    elif [ "$_lcount" -eq 0 ] && [ "$_rcount" -eq 1 ]; then
+        PRACTICE_PENDING_TARGET_STATUS="not_learning"
+        PRACTICE_PENDING_TARGET_MESSAGE="pending occurrence is no longer in Learning"
+        return 1
+    elif [ "$_lcount" -ne 1 ] || [ "$_rcount" -ne 0 ]; then
+        PRACTICE_PENDING_TARGET_STATUS="ambiguous"
+        PRACTICE_PENDING_TARGET_MESSAGE="pending name has multiple occurrences across Learning/Learned"
+        return 1
+    fi
+
+    # Compatibility for legacy/synthetic topics that have no Data rows at all:
+    # identity is limited to one Learning row and one matching data line. A
+    # real topic with Data rows always takes the strict Data/rowid path below.
+    local _data_rows _data_lines
+    _data_rows="$(sqlite3 "$db" "select count(*) from Data where trgt='$_n';" 2>/dev/null)"
+    case "${_data_rows}" in ''|*[!0-9]*) _data_rows=0 ;; esac
+    if [ "$_schema" = 0 ] && [ "$_data_rows" -eq 0 ]; then
+        _data_lines="$(grep -F -c -- "trgt{$note}" "$_data" 2>/dev/null)"
+        case "${_data_lines}" in ''|*[!0-9]*) _data_lines=0 ;; esac
+        if [ "$_data_lines" -eq 1 ]; then
+            if [ -n "$sid" ]; then
+                if ! [[ "$sid" =~ ^[0-9]+$ ]] || \
+                   [ "$(sqlite3 "$db" "select count(*) from learning where rowid=$sid and list='$_n';" 2>/dev/null)" != "1" ]; then
+                    PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+                    PRACTICE_PENDING_TARGET_MESSAGE="selected Learning row is not the unique pending occurrence"
+                    return 1
+                fi
+            else
+                sid="$(sqlite3 "$db" "select rowid from learning where list='$_n' order by rowid limit 1;" 2>/dev/null)"
+            fi
+            if [[ "$sid" =~ ^[0-9]+$ ]]; then
+                PRACTICE_PENDING_TARGET_STATUS="ok"
+                PRACTICE_PENDING_TARGET_SID="$sid"
+                PRACTICE_PENDING_TARGET_DID=""
+                return 0
+            fi
+        fi
+        PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+        PRACTICE_PENDING_TARGET_MESSAGE="no Data row and no unique data line for the pending name"
+        return 1
+    fi
+
+    if [ -n "$sid" ]; then
+        if ! [[ "$sid" =~ ^[0-9]+$ ]] || \
+           [ "$(sqlite3 "$db" "select count(*) from learning where rowid=$sid and list='$_n';" 2>/dev/null)" != "1" ]; then
+            PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+            PRACTICE_PENDING_TARGET_MESSAGE="selected Learning row is not the unique pending occurrence"
+            return 1
+        fi
+    else
+        sid="$(sqlite3 "$db" "select rowid from learning where list='$_n' order by rowid limit 1;" 2>/dev/null)"
+    fi
+    if ! [[ "$sid" =~ ^[0-9]+$ ]]; then
+        PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+        PRACTICE_PENDING_TARGET_MESSAGE="Learning rowid is missing"
+        return 1
+    fi
+    if [ "$_has_identity" != 1 ]; then
+        PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+        PRACTICE_PENDING_TARGET_MESSAGE="identity resolver is unavailable"
+        return 1
+    fi
+    local _did
+    _did="$(note_data_rowid 1 "$sid" 2>/dev/null)"
+    _idrc=$?
+    if [ "$_idrc" -ne 0 ] || ! [[ "$_did" =~ ^[0-9]+$ ]]; then
+        PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+        PRACTICE_PENDING_TARGET_MESSAGE="Data identity is ambiguous or inconsistent"
+        return 1
+    fi
+    if [ "$(sqlite3 "$db" "select count(*) from Data where rowid=$_did and trgt='$_n';" 2>/dev/null)" != "1" ]; then
+        PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+        PRACTICE_PENDING_TARGET_MESSAGE="resolved Data row does not match the pending name"
+        return 1
+    fi
+    if [ "$_schema" = 13 ]; then
+        if [ "$_has_line" != 1 ]; then
+            PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+            PRACTICE_PENDING_TARGET_MESSAGE="data-line resolver is unavailable"
+            return 1
+        fi
+        _line_pos="$(note_data_line_from_rowid "$_did" 2>/dev/null)"
+        _linerc=$?
+        if [ "$_linerc" -ne 0 ] || ! [[ "$_line_pos" =~ ^[0-9]+$ ]]; then
+            PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+            PRACTICE_PENDING_TARGET_MESSAGE="Data/data correspondence is ambiguous or inconsistent"
+            return 1
+        fi
+        if ! declare -F _note_line_matches_data_row >/dev/null 2>&1; then
+            PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+            PRACTICE_PENDING_TARGET_MESSAGE="data-line identity validator is unavailable"
+            return 1
+        fi
+        _line_text="$(sed -n "${_line_pos}p" "$_data" 2>/dev/null)"
+        if ! _note_line_matches_data_row "$_line_text" "$_did"; then
+            PRACTICE_PENDING_TARGET_STATUS="inconsistent"
+            PRACTICE_PENDING_TARGET_MESSAGE="Data/data correspondence is inconsistent"
+            return 1
+        fi
+    fi
+    PRACTICE_PENDING_TARGET_STATUS="ok"
+    PRACTICE_PENDING_TARGET_SID="$sid"
+    PRACTICE_PENDING_TARGET_DID="$_did"
+    return 0
+}
+
+# Consume pending manual/auto intentions only when the target occurrence is
+# demonstrably unique across both state lists. The caller must ensure no other
+# topic session is active (ps_lk absent).
+#
+# Learned_pending is keyed only by name. If a name has more than one occurrence
+# in Learning/Learned, or its Data identity is ambiguous, the pending row and
+# all related metadata are preserved. No first-match/ordinal fallback is used.
+#
+# Result globals (optional for callers):
+#   PRACTICE_PENDING_RESULT       noop|consumed|partial|error|<status>
+#   PRACTICE_PENDING_LAST_STATUS  consumed|ambiguous|not_learning|missing|
+#                                 inconsistent|error
+#   PRACTICE_PENDING_LAST_NOTE    note processed last
+# Returns 0 when there is nothing unresolved, 1 for preserved/ambiguous
+# pending(s), and 2 for a transactional/database error.
 function practice_pending_consume() {
-    local db="$1" mode="${2:-manual}" note origin n o in_learning
+    local db="$1" mode="${2:-manual}" note origin n o
+    local _sid _status _message _consumed=0 _unresolved=0 _errors=0 _first_bad="" _rc
+    PRACTICE_PENDING_RESULT="noop"
+    PRACTICE_PENDING_LAST_STATUS=""
+    PRACTICE_PENDING_LAST_NOTE=""
     [ -n "$db" ] && [ -f "$db" ] || return 0
+
     if [ "$mode" = "all" ]; then
         local where=""
     else
@@ -139,23 +368,70 @@ function practice_pending_consume() {
     fi
     while IFS=$'\t' read -r note origin; do
         [ -n "$note" ] || continue
+        PRACTICE_PENDING_LAST_NOTE="$note"
         n="$(practice_sql_escape "$note")"
-        in_learning="$(sqlite3 "$db" "select count(*) from learning where list='$n';" 2>/dev/null)"
-        if [ "${in_learning:-0}" = "1" ]; then
+        practice_pending_target "$db" "$note"
+        _status="$PRACTICE_PENDING_TARGET_STATUS"
+        _message="$PRACTICE_PENDING_TARGET_MESSAGE"
+        _sid="$PRACTICE_PENDING_TARGET_SID"
+        [ "$_status" = "ok" ] && _status=""
+
+        if [ -z "$_status" ]; then
             o="$(practice_sql_escape "$origin")"
             {
                 printf 'begin;\n'
+                printf "insert into learnt (list) select list from learning where rowid=%s and list='$n';\n" "$_sid"
+                printf "delete from learning where rowid=%s;\n" "$_sid"
                 printf "delete from Learned_pending where note='$n';\n"
-                printf "insert or ignore into learnt (list) values ('$n');\n"
-                printf "delete from learning where list='$n';\n"
                 printf "insert or replace into Learned_origin (note,origin,updated) values ('$n','$o','$(date +%F)');\n"
                 printf "update Practice_evidence set active=0 where note='$n';\n"
                 printf 'commit;\n'
-            } | sqlite3 -bail "$db" >/dev/null 2>&1 || :
+            } | sqlite3 -bail "$db" >/dev/null 2>&1
+            _rc=$?
+            if [ "$_rc" -ne 0 ]; then
+                _status="error"
+                _message="transaction failed; pending was preserved"
+                _errors=$((_errors+1))
+            else
+                _status="consumed"
+                _message=""
+                _consumed=$((_consumed+1))
+            fi
+        fi
+
+        PRACTICE_PENDING_LAST_STATUS="$_status"
+        if [ "$_status" = "consumed" ]; then
+            :
+        elif [ "$_status" = "error" ]; then
+            [ -z "$_first_bad" ] && _first_bad="error"
         else
-            sqlite3 "$db" "pragma busy_timeout=500; delete from Learned_pending where note='$n';" >/dev/null 2>&1 || :
+            _unresolved=$((_unresolved+1))
+            [ -z "$_first_bad" ] && _first_bad="$_status"
+        fi
+        if [ -n "$_message" ]; then
+            printf 'practice_pending_consume: %s (%s): %s\n' "$_status" "$note" "$_message" >&2
         fi
     done < <(sqlite3 -separator $'\t' "$db" "select note,origin from Learned_pending $where;" 2>/dev/null)
+
+
+    if [ "$_errors" -gt 0 ]; then
+        PRACTICE_PENDING_RESULT="error"
+        return 2
+    elif [ "$_unresolved" -gt 0 ]; then
+        if [ "$_consumed" -gt 0 ]; then
+            PRACTICE_PENDING_RESULT="partial"
+        else
+            PRACTICE_PENDING_RESULT="${_first_bad:-partial}"
+        fi
+        [ -z "$_first_bad" ] || PRACTICE_PENDING_LAST_STATUS="$_first_bad"
+        return 1
+    elif [ "$_consumed" -gt 0 ]; then
+        PRACTICE_PENDING_RESULT="consumed"
+        return 0
+    else
+        PRACTICE_PENDING_RESULT="noop"
+        return 0
+    fi
 }
 
 function practice_evidence_ensure() {
@@ -312,6 +588,70 @@ function practice_session_new() {
     PD_SESSION_PRACTICE="$practice"
     export PD_SESSION_ID PD_SESSION_PRACTICE
     [ -d "$pdir" ] && : > "$pdir/.session_results"
+    practice_session_r1_base_reset "$pdir" "$practice"
+    [ -n "$practice" ] && rm -f "$pdir/.${practice}.r1consolidated"
+}
+
+# Base R1 de la sesión: fotografía del acumulado persistente (.1) al iniciar.
+# Es estado de sesión, no una segunda estadística: .1 sigue siendo la fuente.
+function practice_session_r1_base_reset() {
+    local pdir="$1" practice="$2" n=0
+    [ -n "$pdir" ] && [ -n "$practice" ] || return 0
+    n="$(practice_log_count "$pdir/$practice.1")"
+    printf '%s
+' "${n:-0}" > "$pdir/.${practice}.r1base"
+}
+
+function practice_session_r1_new_count() {
+    local pdir="$1" n=0
+    [ -n "$pdir" ] || { printf '0'; return; }
+    if [ -f "$pdir/.session_results" ] && [ -s "$pdir/.session_results" ]; then
+        n="$(awk -F '\t' 'NF >= 1 && $1 != "" { print $1 }' "$pdir/.session_results" 2>/dev/null             | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+    else
+        n="${count_easy:-0}"
+    fi
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    printf '%s' "$n"
+}
+
+# Acumulado anterior visible en el visor. Si falta la fotografía de sesión,
+# se deriva de .1 menos las conocidas de la sesión actual.
+function practice_session_r1_base() {
+    local pdir="$1" practice="$2" n=0 total=0 new=0 f
+    [ -n "$pdir" ] && [ -n "$practice" ] || { printf '0'; return; }
+    f="$pdir/.${practice}.r1base"
+    if [ -f "$f" ]; then
+        n="$(sed -n '1p' "$f" 2>/dev/null)"
+    else
+        total="$(practice_log_count "$pdir/$practice.1")"
+        new="$(practice_session_r1_new_count "$pdir")"
+        n=$(( total - new ))
+        [ "$n" -lt 0 ] && n=0
+    fi
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    printf '%s' "$n"
+}
+
+# Consolidación idempotente al finalizar la sesión. .session_results es la
+# fuente de las conocidas R1 de la sesión; .1 es el acumulado persistente.
+# El marcador evita que callbacks repetidos vuelvan a consolidar.
+function practice_session_r1_consolidate() {
+    local pdir="$1" practice="$2" marker tmp
+    [ -n "$pdir" ] && [ -n "$practice" ] || return 0
+    [ -f "$pdir/.session_results" ] || return 0
+    marker="$pdir/.${practice}.r1consolidated"
+    if [ -n "${PD_SESSION_ID:-}" ] && [ "$(sed -n '1p' "$marker" 2>/dev/null)" = "$PD_SESSION_ID" ]; then
+        return 0
+    fi
+    tmp="$pdir/.${practice}.r1add.$$"
+    awk -F '\t' 'NF >= 1 && $1 != "" { print $1 }' "$pdir/.session_results" 2>/dev/null         | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed '/^$/d' > "$tmp" || : > "$tmp"
+    practice_log_add "$pdir/$practice.1" "$tmp"
+    rm -f "$tmp"
+    if [ -n "${PD_SESSION_ID:-}" ]; then
+        printf '%s
+' "$PD_SESSION_ID" > "$marker"
+    fi
+    return 0
 }
 
 function practice_mark_easy() {

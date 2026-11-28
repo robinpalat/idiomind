@@ -312,7 +312,9 @@ while IFS= read -r tpc; do
             elif [ "${eligible_set[$item]+_}" ]; then
                 chk="TRUE"
                 if [ -z "${origin_set[$item]:-}" ] && [ -z "${pending_set[$item]:-}" ]; then
-                    practice_pending_set "$tpcdb" "$item" auto >/dev/null 2>&1 || :
+                    if ! practice_pending_set "$tpcdb" "$item" auto >/dev/null 2>&1; then
+                        chk=FALSE
+                    fi
                 fi
             fi
 

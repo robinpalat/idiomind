@@ -9,6 +9,22 @@ __GUI_COMMON_SH=1
 
 GUI_BASE_OPTS=(--name=Idiomind --class=Idiomind --center)
 
+# Sanitiza un valor destinado a una celda de `yad --list`. YAD usa '|' como
+# separador de columnas y el salto de línea como separador de filas: si un
+# título de noticia o una fuente externa los contiene, las columnas se
+# desplazan y el texto puede acabar donde YAD espera un valor de color.
+# No modifica los datos almacenados, solo la copia que se entrega a YAD.
+function yad_cell() {
+    printf '%s' "${1:-}" | tr '\r\n\t|' '    ' \
+        | tr -d '\000-\010\013\014\016-\037'
+}
+
+# Igual que yad_cell pero para un flujo línea a línea, preservando los
+# saltos de línea que separan celdas.
+function yad_cell_stream() {
+    sed 's/[[:cntrl:]]/ /g; s/|/ /g'
+}
+
 function gui_msg() {
     [ -n "${3}" ] && title="${3}" || title=Idiomind
     [ -n "${4}" ] && btn="${4}" || btn="$(gettext "OK")"

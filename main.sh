@@ -43,10 +43,19 @@ if [ ! -d "$HOME/.idiomind" ] || [ ! -f "$HOME/.config/idiomind/config" ]; then
     /usr/share/idiomind/ifs/1u.sh & exit 1
 fi
 
-
 # Carga la configuración persistente y establece las variables de entorno
 # utilizadas por el resto del proceso.
 source /usr/share/idiomind/default/c.conf
+
+if [ -r "$DS/ifs/rename_txn.sh" ]; then
+    source "$DS/ifs/rename_txn.sh"
+    rename_txn_recover_all "$DM_tl" >/dev/null 2>&1 || :
+fi
+if [ -r "$DS/ifs/idmnd.sh" ]; then
+    source "$DS/ifs/cmns.sh"
+    source "$DS/ifs/idmnd.sh"
+    idmnd_txn_recover_all "$DM_t" >/dev/null 2>&1 || :
+fi
 
 # Valida que los idiomas estén definidos. El archivo temporal .langc permite
 # omitir esta validación durante una configuración transitoria.
@@ -211,6 +220,11 @@ fi
 
 function topic() {
     source "$DS/ifs/cmns.sh"
+    # El visor individual se ejecuta como hijo de YAD (vwr.sh). Se le pasa el
+    # topic de esta ventana de forma explícita para que no dependa del topic
+    # activo global ni del entorno exportado por este proceso.
+    export IDMIND_VWR_TOPIC="$tpc"
+    export list_idmap="$DT/list_$(printf '%s' "$tpc" | md5sum | cut -c1-12).ids"
     f_lock 0 "$DT/tpc_lk"
     export -f tpc_db msg
     [ -f "${DC_tlt}/stts" ] && stts=$(sed -n 1p "${DC_tlt}/stts")
@@ -225,6 +239,17 @@ function topic() {
             export ls${n}="$(tpc_db 5 "$ta")"; cnt="ls${n}"
             let n++
         done
+        # Identidad estable de la instantánea SQLite: rowid + nombre, en el
+        # mismo orden con el que add_pos_col asigna POS/ID a cada fila.
+        if [ -f "$tpcdb" ]; then
+            export ls1_rows="$(sqlite3 -separator $'\t' "$tpcdb" \
+                "select rowid, list from learning order by rowid;" 2>/dev/null)"
+            export ls2_rows="$(sqlite3 -separator $'\t' "$tpcdb" \
+                "select rowid, list from learnt order by rowid;" 2>/dev/null)"
+        else
+            export ls1_rows=""
+            export ls2_rows=""
+        fi
         cfg0=$(wc -l < "${DC_tlt}/data")
         export cfg1="$(grep -c '[^[:space:]]' <<< "$ls1")"
         export cfg2="$(grep -c '[^[:space:]]' <<< "$ls2")"
@@ -260,8 +285,6 @@ function topic() {
         export cnf3=$(mktemp "$DT/cnf3.XXXXXX")
         export cnf4=$(mktemp "$DT/cnf4.XXXXXX")
 
-	labels_level=( "$(gettext "Fresh Topic")" "$(gettext "Fresh Topic")" "$(gettext "Fresh Topic")" "$(gettext "Fresh Topic")" "$(gettext "Familiar Topic")" "$(gettext "Familiar Topic")" "$(gettext "Familiar Topic")" "$(gettext "Familiar Topic")" "$(gettext "Familiar Topic")" "$(gettext "Mastered Topic")" )
-
 	if [ ${stts} -eq 1 ]; then
 		labels_status=("$(gettext "Learning")" "$(gettext "Reviewing for the first time")" "$(gettext "Reviewing for the second time")" "$(gettext "Reviewing for the third time")" "$(gettext "Reviewing for the fourth time")" "$(gettext "Reviewing for the fifth time")" "$(gettext "Reviewing for the sixth time")" "$(gettext "Reviewing for the seventh time")" "$(gettext "Final review")" "$(gettext "Final review")")
 		[ ${count_date_reviews} -gt 0 ] && btn_review="$(gettext "Finalize Review")" || btn_review="$(gettext "Mark as Learnt")"
@@ -282,8 +305,12 @@ function topic() {
 		btn_review="$(gettext "Back to Review")"
 	fi
 
-		export label_level="${labels_level[${count_date_reviews}]}"
-		[ ${stts} -eq 2 ] && label_level="$(gettext "Mastered Topic")"
+		case "$(topic_level_from_values "${stts}" "${count_date_reviews}")" in
+			familiar) label_level="$(gettext "Familiar Topic")" ;;
+			mastered) label_level="$(gettext "Mastered Topic")" ;;
+			*) label_level="$(gettext "Fresh Topic")" ;;
+		esac
+		export label_level
 		label_review="${labels_status[${count_date_reviews}]}"
 		[ ${stts} -eq 2 ] && label_review=""
 		export label_review
@@ -366,32 +393,58 @@ fi
 export lbl1 label_serie
 }
     
-    oclean() { cleanups "$cnf1" "$cnf3" "$cnf4" "$DT/tpc_lk"; rm -f "$DT"/list_*.fifo "$DT/nb.xid" 2>/dev/null; }
+    oclean() {
+        cleanups "$cnf1" "$cnf3" "$cnf4" "$DT/tpc_lk"
+        rm -f "$DT"/list_*.fifo "$DT"/list_*.ids "$DT"/.yad_list_print_* "$DT"/nb.xid 2>/dev/null
+        # Los registros de stderr de YAD deben ser acotados: conservar solo
+        # los del día y descartar restos antiguos de sesiones interrumpidas.
+        find "$DT" -maxdepth 1 -type f -name 'ylp_*.err' -mtime +1 \
+            -delete 2>/dev/null
+    }
 
     persist_manual_intent() {
+        [ "${LIST_APPLY_BLOCKED:-0}" != 1 ] || return 0
         [ -f "${cnf1:-}" ] || return 0
         [ -n "${tpcdb:-}" ] && [ -f "$tpcdb" ] || return 0
-        [ -r "${DS:-}/ifs/consolidation.sh" ] && source "${DS:-}/ifs/consolidation.sh"
+        [ -r "${DS:-}/practice/consolidation.sh" ] && source "${DS:-}/practice/consolidation.sh"
         type practice_schema_ensure >/dev/null 2>&1 || return 0
         practice_schema_ensure "$tpcdb" >/dev/null 2>&1 || :
-        local raw_line item trgt rest chk
+        local raw_line item trgt rest chk row_id snap
         while IFS= read -r raw_line || [ -n "$raw_line" ]; do
             item="$(printf '%s' "$raw_line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
             [ -n "$item" ] || continue
-            trgt="${item%%|*}"
+            raw_id="${item%%|*}"
+            row_id=""
+            if [[ "$raw_id" =~ ^id:([0-9]+)$ ]]; then
+                row_id="${BASH_REMATCH[1]}"
+                trgt="$(sqlite3 "$tpcdb" "select list from learning where rowid=${row_id};" 2>/dev/null)"
+                snap=""
+                [ -f "${list_idmap:-}" ] && snap="$(awk -F'\t' -v id="$row_id" \
+                    '$1==id { sub(/^[^\t]*\t/, ""); print; exit }' "$list_idmap" 2>/dev/null)"
+                if [ -n "$snap" ]; then
+                    [ "$trgt" = "$snap" ] || continue
+                    trgt="$snap"
+                fi
+            else
+                trgt="$raw_id"
+            fi
             rest="${item#*|}"
             chk="${rest%%|*}"
             [ "$chk" = "TRUE" ] || continue
             trgt="$(printf '%s' "$trgt" | sed -E 's/<[^>]+>//g' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
             [ -n "$trgt" ] || continue
-            practice_pending_set "$tpcdb" "$trgt" manual >/dev/null 2>&1 || :
+            if ! practice_pending_set "$tpcdb" "$trgt" manual "${row_id:-}" >/dev/null 2>&1; then
+                printf 'persist_manual_intent: pending not stored for %s (%s)\n' \
+                    "$trgt" "${PRACTICE_PENDING_SET_RESULT:-error}" >&2
+            fi
         done < "$cnf1"
     }
 
-    # ¿Debe aplicarse la selección al cerrar el notebook? Sí solo si el
-    # cierre fue el normal (2: X/Esc remapeado, 3: Practice) y no hay
-    # otra sesión activa (ps_lk). Si hay ps_lk, la intención manual se
-    # persiste en Learned_pending y se consume cuando el bloqueo permite.
+    # ¿Debe ejecutarse apply al cerrar el notebook? Sí para 2 (botón Close
+    # o X/Esc remapeado) y 3 (Practice), pero notebook_1 marca
+    # LIST_APPLY_BLOCKED cuando el cierre no tuvo sincronización válida:
+    # en ese caso apply guarda la nota y no toca learning/learnt. Si hay
+    # ps_lk, la intención manual se persiste y se consume al liberar.
     should_apply() {
         case "$1" in
             2|3)
@@ -412,11 +465,12 @@ export lbl1 label_serie
                 then echo -e "\n${note_mod}" > "${note}"
                 else echo "${note_mod}" > "${note}"; fi
             fi
-            [ -r "${DS:-}/ifs/consolidation.sh" ] && source "${DS:-}/ifs/consolidation.sh"
+            [ -r "${DS:-}/practice/consolidation.sh" ] && source "${DS:-}/practice/consolidation.sh"
             if [ -n "${tpcdb:-}" ] && [ -f "$tpcdb" ]; then
                 practice_schema_ensure "$tpcdb" >/dev/null 2>&1 || :
             fi
-            if grep TRUE "${cnf1}" >/dev/null 2>&1; then
+            if [ "${LIST_APPLY_BLOCKED:-0}" != 1 ] && \
+               grep TRUE "${cnf1}" >/dev/null 2>&1; then
                 f_lock 1 "$DT/tpc_lk"
                 export cnf1 tpcdb
 
@@ -448,12 +502,27 @@ export lbl1 label_serie
                             item="$(printf '%s' "$raw_line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
                             [ -n "$item" ] || continue
 
-                            trgt="${item%%|*}"
+                            raw_id="${item%%|*}"
                             rest="${item#*|}"
                             chk="${rest%%|*}"
-
-                            trgt="$(printf '%s' "$trgt" | sed -E 's/<[^>]+>//g' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-                            [ -n "$trgt" ] || continue
+                            row_id=""
+                            if [[ "$raw_id" =~ ^id:([0-9]+)$ ]]; then
+                                row_id="${BASH_REMATCH[1]}"
+                                trgt="$(sqlite3 "$tpcdb" \
+                                    "select list from learning where rowid=${row_id};" 2>/dev/null)"
+                                [ -n "$trgt" ] || continue
+                                snap=""
+                                [ -f "${list_idmap:-}" ] && snap="$(awk -F'\t' -v id="$row_id" \
+                                    '$1==id { sub(/^[^\t]*\t/, ""); print; exit }' "$list_idmap" 2>/dev/null)"
+                                if [ -n "$snap" ]; then
+                                    [ "$trgt" = "$snap" ] || continue
+                                    trgt="$snap"
+                                fi
+                            else
+                                trgt="$raw_id"
+                                trgt="$(printf '%s' "$trgt" | sed -E 's/<[^>]+>//g' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                                [ -n "$trgt" ] || continue
+                            fi
 
                             trgt_e="$(sql_escape "$trgt")"
 
@@ -484,8 +553,15 @@ export lbl1 label_serie
                                 fi
                                 [ -n "$origin" ] || origin="manual"
 
-                                printf "INSERT INTO learnt (list) SELECT '%s' WHERE EXISTS (SELECT 1 FROM learning WHERE list='%s') AND NOT EXISTS (SELECT 1 FROM learnt WHERE list='%s');\n" "$trgt_e" "$trgt_e" "$trgt_e"
-                                printf "DELETE FROM learning WHERE list='%s';\n" "$trgt_e"
+                                if [ -n "$row_id" ]; then
+                                    # Identidad estable: mover exactamente esta fila,
+                                    # sin colapsar duplicados homónimos.
+                                    printf "INSERT INTO learnt (list) SELECT list FROM learning WHERE rowid=%s;\n" "$row_id"
+                                    printf "DELETE FROM learning WHERE rowid=%s;\n" "$row_id"
+                                else
+                                    printf "INSERT INTO learnt (list) SELECT '%s' WHERE EXISTS (SELECT 1 FROM learning WHERE list='%s') AND NOT EXISTS (SELECT 1 FROM learnt WHERE list='%s');\n" "$trgt_e" "$trgt_e" "$trgt_e"
+                                    printf "DELETE FROM learning WHERE list='%s';\n" "$trgt_e"
+                                fi
                                 printf "DELETE FROM Learned_pending WHERE note='%s';\n" "$trgt_e"
                                 printf "INSERT OR REPLACE INTO Learned_origin (note,origin,updated) SELECT '%s','%s','%s' WHERE EXISTS (SELECT 1 FROM learnt WHERE list='%s');\n" "$trgt_e" "$origin" "$(date +%F)" "$trgt_e"
                                 printf "UPDATE Practice_evidence SET active=0 WHERE note='%s' AND EXISTS (SELECT 1 FROM learnt WHERE list='%s');\n" "$trgt_e" "$trgt_e"
@@ -512,10 +588,12 @@ export lbl1 label_serie
                 coll_tpc_stats 0
             fi
 
-            if type practice_pending_consume >/dev/null 2>&1; then
+            if [ "${LIST_APPLY_BLOCKED:-0}" != 1 ] && \
+               type practice_pending_consume >/dev/null 2>&1; then
                 practice_pending_consume "$tpcdb" manual >/dev/null 2>&1 || :
             fi
             
+            LIST_APPLY_BLOCKED=0
             ntpc=$(cut -d '|' -f 3 < "${cnf4}")
             if [ "${tpc}" != "${ntpc}" ] && [ -n "$ntpc" ]; then
             if [[ "${tpc}" != "$(sed -n 1p "$HOME/.config/idiomind/tpc")" ]]; then

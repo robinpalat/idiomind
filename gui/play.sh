@@ -133,16 +133,21 @@ gui_play_lists_options() {
     unset iteml[${rword}]
     lst=`for i in "${iteml[@]}"; do echo -n "!$i"; done`
     lst_opts1="$set$lst"
-    vismode=$(tpc_db 1 config vismode "") || vismode=present
-    [ -z "$vismode" ] && vismode=present
+    vismode=$(tpc_db 1 config vismode "") || vismode=Presentation
+    [ -z "$vismode" ] && vismode=Presentation
     case "$vismode" in
-        osd) vlist="osd!present!none" ;;
-        none) vlist="none!present!osd" ;;
-        *) vlist="present!osd!none" ;;
+        osd) vlist="osd!Presentation!none" ;;
+        none) vlist="none!Presentation!osd" ;;
+        *) vlist="Presentation!osd!none" ;;
     esac
     tab1=$(mktemp "$DT/XXXXXX")
     tab2=$(mktemp "$DT/XXXXXX")
     c=$((RANDOM%100000)); KEY=$c
+
+    # Intervalo entre notas: el selector es 0-100 en YAD, asi que se acota
+    # el valor mostrado a [4,10] y se recuerda acotado.
+    if ! [[ ${loop} =~ ^[0-9]+$ ]] || [ ${loop} -lt 4 ]; then loop=4; fi
+    if [ ${loop} -gt 10 ]; then loop=10; fi
 
     if [ $(( in0+in1+in2+in3+in4 )) = 0 ] && [ $stts -lt 10 ]; then
 		echo " $(gettext "Nothing to play")" | \
@@ -165,7 +170,7 @@ gui_play_lists_options() {
 		--field="$(gettext "Use desktop notifications")":CHK "$ntosd" \
 		--field="$(gettext "Pause between notes (sec)")":SCL "$loop" \
 		--field="$(gettext "Repeat sounding out")":CB "$lst_opts1" \
-		--field="$(gettext "Presentation")":CB "$vlist" > "$tab2" &
+		--field="$(gettext "Viewing Mode")":CB "$vlist" > "$tab2" &
     else
 		yad --plug=$KEY --form --tabnum=2 \
 		--align=right --center \

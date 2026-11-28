@@ -1558,3 +1558,15 @@ msgstr "mot"
 
 msgid "words"
 msgstr "mots"
+
+msgid "Current status"
+msgstr "État actuel"
+
+msgid "Spaced repetition stages"
+msgstr "Étapes de répétition espacée"
+
+msgid "topic"
+msgstr "thème"
+
+msgid "Notes activity"
+msgstr "Activité des notes"

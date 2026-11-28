@@ -20,8 +20,18 @@ fi
 __GUI_VWR_TERM_SH=1
 
 # $1 = lista (1 learning | 2 learnt), $2 = nombre seleccionado,
-# $3 = posición de fila (columna oculta @fore@ que yad adjunta al doble clic).
+# $3 = posición de fila (columna oculta POS que yad adjunta al doble clic).
 vwr_resolve() {
+
+    local _state_id="${4:-}" _line=""
+    if [ -z "${_state_id}" ] && declare -F note_state_rowid >/dev/null 2>&1; then
+        _state_id="$(note_state_rowid "${1}" "${3}" 2>/dev/null)"
+    fi
+    vwr_state_id="${_state_id}"
+    vwr_data_id=""
+    if [ -n "${_state_id}" ] && declare -F note_data_rowid >/dev/null 2>&1; then
+        vwr_data_id="$(note_data_rowid "${1}" "${_state_id}" 2>/dev/null)"
+    fi
 
     if [ ${1} = 1 ]; then
         index="$(tpc_db 5 learning)"
@@ -43,7 +53,15 @@ vwr_resolve() {
     if [ -z "${_item}" ]; then
         _item="$(sed -n 1p <<< "${index}")"; export index_pos=1
     fi
-    item="$(grep -F -m 1 "trgt{${_item}}" "$DC_tlt/data" |sed 's/}/}\n/g')"
+    if [[ "${vwr_data_id}" =~ ^[0-9]+$ ]] && declare -F note_data_line_from_rowid >/dev/null 2>&1; then
+        _line="$(note_data_line_from_rowid "${vwr_data_id}" 2>/dev/null)"
+        _item="$(sqlite3 "$DC_tlt/tpc" "select trgt from Data where rowid=${vwr_data_id};" 2>/dev/null)"
+    fi
+    if [ -n "${_line}" ]; then
+        item="$(sed -n "${_line}p" "$DC_tlt/data" |sed 's/}/}\n/g')"
+    else
+        item="$(grep -F -m 1 "trgt{${_item}}" "$DC_tlt/data" |sed 's/}/}\n/g')"
+    fi
     type="$(grep -oP '(?<=type{).*(?=})' <<< "${item}")"
     export trgt="$(grep -oP '(?<=trgt{).*(?=})' <<< "${item}")"
     export srce="$(grep -oP '(?<=srce{).*(?=})' <<< "${item}")"
@@ -61,11 +79,9 @@ vwr_resolve() {
 
     if [ ${type} = 1 ]; then
         export cmd_listen="$DS/play.sh play_word "\"${trgt}\"" ${cdid}"
-        [ "$mark" = TRUE ] && grmr="<b>$grmr</b>"
         vwr_kind=word
     elif [ ${type} = 2 ]; then
         export cmd_listen="$DS/play.sh play_sentence ${cdid}"
-        [ "$mark" = TRUE ] && grmr="<b>$grmr</b>"
         vwr_kind=sentence
     else
         trgt="${_item} <small>[Text missing]</small>"

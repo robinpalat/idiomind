@@ -1482,3 +1482,15 @@ msgstr "parola"
 
 msgid "words"
 msgstr "parole"
+
+msgid "Current status"
+msgstr "Stato attuale"
+
+msgid "Spaced repetition stages"
+msgstr "Fasi di ripetizione dilazionata"
+
+msgid "topic"
+msgstr "tema"
+
+msgid "Notes activity"
+msgstr "Attività delle note"

@@ -3,7 +3,11 @@
 
 function create_tpcdb() {
     tpc="${2}"
-    tpcdb="${DM_tl}/${2}/.conf/tpc"
+    if [ -n "${IDMND_STAGE_TOPIC:-}" ]; then
+        tpcdb="${IDMND_STAGE_TOPIC}/.conf/tpc"
+    else
+        tpcdb="${DM_tl}/${2}/.conf/tpc"
+    fi
     [ -f "$tpcdb" ] && rm "$tpcdb"
     dtec="$(date +%F)"
     echo -e "\n--- creating topic database..."

@@ -99,6 +99,47 @@ function coll_tpc_stats() {
     echo "${f0},${f1},${f2},${f3},${f4}" > "${pross}"
 }
 
+# Distribución actual de topics según la clasificación canónica de cmns.sh
+# (Fresh/Familiar/Mastered). Solo cuenta topics clasificables (stts 1-10);
+# inactivos (0/12) y entradas no-topic (11/13/14) se informan aparte.
+function coll_topic_distribution() {
+    local base="${DM_tl:-}" d topic level
+    local fresh=0 familiar=0 mastered=0 inactive=0 unclassified=0 total=0
+
+    if [ -n "$base" ] && [ -d "$base" ]; then
+        while IFS= read -r d; do
+            [ -n "$d" ] || continue
+            topic="$(basename "$d")"
+            level="$(topic_level "$topic" "$base")"
+            case "$level" in
+                fresh) fresh=$((fresh + 1)) ;;
+                familiar) familiar=$((familiar + 1)) ;;
+                mastered) mastered=$((mastered + 1)) ;;
+                inactive) inactive=$((inactive + 1)) ;;
+                *) unclassified=$((unclassified + 1)) ;;
+            esac
+        done < <(find "$base" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print 2>/dev/null)
+    fi
+    total=$((fresh + familiar + mastered))
+    printf "data3='[{\"fresh\":%d,\"familiar\":%d,\"mastered\":%d,\"total\":%d,\"inactive\":%d,\"unclassified\":%d}]'\n" \
+        "$fresh" "$familiar" "$mastered" "$total" "$inactive" "$unclassified"
+}
+
+# Refresca data3 en el fichero de caché sin tocar data1/data2 ni el historial.
+function refresh_topic_distribution() {
+    local line tmp
+    [ -n "${data:-}" ] || return 1
+    line="$(coll_topic_distribution)" || return 1
+    tmp="${data}.dist.$$"
+    if [ -f "$data" ]; then
+        grep -v '^data3=' "$data" > "$tmp" 2>/dev/null || : > "$tmp"
+    else
+        : > "$tmp"
+    fi
+    printf '%s\n' "$line" >> "$tmp"
+    mv -f "$tmp" "$data"
+}
+
 function coll_items_stats() {
     
     compute() {
@@ -412,7 +453,7 @@ function stats() {
     fi
     # Recopilación y persistencia: idéntica a antes, en silencio.
     {
-        if [ ! -e "${data}" -o -e "${pross}" ]; then
+        if [ ! -e "${data}" -o -e "${pross}" ] || ! grep -q '^data1=' "${data}" 2>/dev/null; then
             f_lock 1 "$DT/p_stats"
             [ ! -e "${data}" ] && cp -f "${databk}" "${data}"
             [ ! -e "${pross}" ] && coll_tpc_stats 0
@@ -420,6 +461,9 @@ function stats() {
             f_lock 3 "$DT/p_stats"
         fi
     } >/dev/null 2>&1
+    # La primera página es estado actual, no historial mensual: se refresca
+    # en cada apertura a partir de .conf/stts y reviews.
+    refresh_topic_distribution >/dev/null 2>&1 || :
     if [ -f "${no_data}" ]; then
         source "$DS/ifs/cmns.sh"
         sleep 1 && msg "$(gettext "Insufficient data")\n" dialog-information "Idiomind" &

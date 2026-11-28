@@ -121,6 +121,10 @@ function data_update() {
     local _trgt="${1}" _srce="${2}" _exmp="${3}" _defn="${4}" _note="${5}"
     local _wrds="${6}" _grmr="${7}" _tags="${8}" _mark="${9}" _refr="${10}"
     local _imag="${11}" _link="${12}" _cdid="${13}" _type="${14}"
+    # Optional 15th argument: the name that currently exists in Data before a
+    # rename. The edit flow changes the data-file line before calling this
+    # function, so locating the row by the new name silently updates 0 rows.
+    local _old="${15:-${1}}"
     _trgt="${_trgt//\'/\'\'}"  _srce="${_srce//\'/\'\'}"
     _exmp="${_exmp//\'/\'\'}"  _defn="${_defn//\'/\'\'}"
     _note="${_note//\'/\'\'}"  _wrds="${_wrds//\'/\'\'}"
@@ -128,12 +132,13 @@ function data_update() {
     _mark="${_mark//\'/\'\'}"  _refr="${_refr//\'/\'\'}"
     _imag="${_imag//\'/\'\'}"  _link="${_link//\'/\'\'}"
     _cdid="${_cdid//\'/\'\'}"  _type="${_type//\'/\'\'}"
+    _old="${_old//\'/\'\'}"
     sqlite3 "$DC_tlt/tpc" "pragma busy_timeout=500;
-    UPDATE Data SET srce='${_srce}',exmp='${_exmp}',defn='${_defn}',
+    UPDATE Data SET trgt='${_trgt}',srce='${_srce}',exmp='${_exmp}',defn='${_defn}',
     note='${_note}',wrds='${_wrds}',grmr='${_grmr}',tags='${_tags}',
     mark='${_mark}',refr='${_refr}',imag='${_imag}',link='${_link}',
     cdid='${_cdid}',type='${_type}'
-    WHERE trgt='${_trgt}';"
+    WHERE trgt='${_old}';"
 }
 
 function data_delete() {
@@ -171,75 +176,228 @@ function toggle_note_mark() {
     printf '%s' "${_new}"
 }
 
+# marks sólo guarda nombres: no puede representar dos homónimas por separado.
+# Data.mark conserva el estado individual; esta función deja la fila de marks
+# como agregado del nombre: existe una vez si alguna fila Data con ese nombre
+# está marcada, y no existe si ninguna lo está. No cambia otras notas.
+note_mark_sync_name() { # $1=sqlite db $2=name
+    local _db="${1}" _name="${2}" _name_sql _marked
+    [ -n "${_db}" ] && [ -f "${_db}" ] || return 1
+    [ -n "${_name}" ] || return 0
+    [ "$(sqlite3 "${_db}" "select count(*) from sqlite_master where type='table' and name='marks';" 2>/dev/null)" = 1 ] || return 1
+    _name_sql="${_name//\'/\'\'}"
+    _marked="$(sqlite3 "${_db}" \
+        "select count(*) from Data where trgt='${_name_sql}' and mark='TRUE';" 2>/dev/null)"
+    case "${_marked}" in ''|*[!0-9]*) return 1 ;; esac
+    sqlite3 "${_db}" "pragma busy_timeout=500;
+        delete from marks where list='${_name_sql}';" >/dev/null 2>&1 || return 1
+    if [ "${_marked}" -gt 0 ]; then
+        sqlite3 "${_db}" "pragma busy_timeout=500;
+            insert into marks (list) values ('${_name_sql}');" >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+# Rebuild Learning/Learned without destroying demonstrated identities.
+#
+# The current schema has no persistent occurrence id. This function therefore:
+# - validates existing Learning/Learned rows as name groups against Data/data;
+# - keeps table and rowid untouched when the group is consistent;
+# - refuses to change anything if a state row is orphan, a name group does not
+#   match Data, or Data/data is inconsistent;
+# - adds a state row only for a unique Data row with no previous state;
+# - never touches Learned_origin, Learned_pending, Practice_evidence or marks.
+#
+# For one state row per name, the existing note_data_rowid resolver is still
+# used. For a group of homonyms it validates the group counts (state rows vs
+# Data rows) and preserves every row unchanged; it does not invent an
+# occurrence mapping.
+#
+# Result globals:
+#   REBUILD_LEARNING_RESULT  nochange|completed|ambiguous|inconsistent|error
+#   REBUILD_LEARNING_MESSAGE
+# Returns 0 for nochange/completed, 1 for an identity abort, 2 for SQL error.
 function rebuild_learning_lists() {
     local data_file="$1"
     local db_file="$2"
     local mast="$3"
+    local conf data schema entry line sid rid name did origin sql _tmp _rc _pos _text
+    local _has_line=0 _additions=0
+    local -A _state_counts=() _data_counts=()
+    local -a _lrows=() _rrows=() _drows=()
+    REBUILD_LEARNING_RESULT=""
+    REBUILD_LEARNING_MESSAGE=""
 
-    [ -f "$data_file" ] || return 1
-    [ -f "$db_file" ] || return 1
+    [ -f "$data_file" ] || {
+        REBUILD_LEARNING_RESULT="missing"
+        REBUILD_LEARNING_MESSAGE="data file is unavailable"
+        return 1
+    }
+    [ -f "$db_file" ] || {
+        REBUILD_LEARNING_RESULT="missing"
+        REBUILD_LEARNING_MESSAGE="topic database is unavailable"
+        return 1
+    }
+    conf="$(dirname "$db_file")"
+    data="$conf/data"
+    local DC_tlt="$conf"
 
-    if [ -r "${DS:-}/ifs/consolidation.sh" ]; then
-        source "${DS:-}/ifs/consolidation.sh"
-    fi
-    if type practice_schema_ensure >/dev/null 2>&1; then
-        practice_schema_ensure "$db_file" >/dev/null 2>&1 || :
-    fi
-    sqlite3 "$db_file" "pragma busy_timeout=500;
-    create table if not exists learning (list TEXT);
-    create table if not exists learnt (list TEXT);" >/dev/null 2>&1 || :
-
-    declare -A origin_set=()
-    while IFS=$'\t' read -r note origin; do
-        [ -n "$note" ] && origin_set["$note"]="${origin:-manual}"
-    done < <(sqlite3 -separator $'\t' "$db_file" \
-        "select note,origin from Learned_origin;" 2>/dev/null)
-
-    declare -A seen_notes=()
-
-    {
-        printf 'BEGIN TRANSACTION;\n'
-        printf 'DELETE FROM learnt;\n'
-        printf 'DELETE FROM learning;\n'
-
-        while IFS= read -r raw_line || [ -n "$raw_line" ]; do
-
-            local line
-            line="$(printf '%s' "$raw_line" |
-                sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-
-            [ -n "$line" ] || continue
-
-            local trgt
-            trgt="$(sed -n 's/.*trgt{\([^}]*\)}.*/\1/p' <<< "$line")"
-
-            [ -n "$trgt" ] || continue
-            [ "$trgt" != " " ] || continue
-            [ "${seen_notes[$trgt]+_}" ] && continue
-            seen_notes["$trgt"]=1
-
-            trgt="${trgt//\'/\'\'}"
-            local origin="${origin_set[$trgt]:-}"
-
-            if [ "$mast" = "TRUE" ] && [ -z "$origin" ]; then
-                printf "INSERT INTO learning (list) VALUES ('%s');\n" "$trgt"
-            else
-                printf "INSERT INTO learnt (list) VALUES ('%s');\n" "$trgt"
-                printf "UPDATE Practice_evidence SET active=0 WHERE note='%s';\n" "$trgt"
-                if [ -n "$origin" ]; then
-                    printf "INSERT OR REPLACE INTO Learned_origin (note,origin,updated) VALUES ('%s','%s','%s');\n" \
-                        "$trgt" "$origin" "$(date +%F)"
-                else
-                    printf "INSERT OR IGNORE INTO Learned_origin (note,origin,updated) VALUES ('%s','manual','%s');\n" \
-                        "$trgt" "$(date +%F)"
-                fi
-            fi
-
+    # Explicit topic-wide transitions retain the historical "all notes" result.
+    # These are used only by mark_to_learn/mark_as_learned callers after they
+    # have intentionally changed origin/evidence. Ordinary rebuild calls are
+    # safe/reconciling and never use this branch.
+    if [ "${4:-}" = "force-learning" ] || [ "${4:-}" = "force-learned" ]; then
+        local _force_table=learning _force_name _force_sql
+        [ "${4:-}" = "force-learned" ] && _force_table=learnt
+        _force_sql=$'BEGIN;\nDELETE FROM learning;\nDELETE FROM learnt;\n'
+        while IFS= read -r line || [ -n "$line" ]; do
+            _force_name="$(sed -n 's/.*trgt{\([^}]*\)}.*/\1/p' <<< "$line")"
+            [ -n "$_force_name" ] || continue
+            _force_sql+="INSERT INTO ${_force_table} (list) VALUES ('${_force_name//\'/\'\'}');"
+            _force_sql+=$'\n'
         done < "$data_file"
+        _force_sql+=$'COMMIT;\n'
+        printf '%s' "$_force_sql" | sqlite3 -bail "$db_file" >/dev/null 2>&1
+        if [ $? -ne 0 ]; then
+            REBUILD_LEARNING_RESULT="error"
+            REBUILD_LEARNING_MESSAGE="topic-wide transition failed"
+            return 2
+        fi
+        REBUILD_LEARNING_RESULT="completed"
+        REBUILD_LEARNING_MESSAGE="topic-wide transition to ${_force_table}"
+        return 0
+    fi
+    local NOTE_IDENTITY_STATUS NOTE_DATA_LINE_STATUS
+    declare -F note_data_line_from_rowid >/dev/null 2>&1 && _has_line=1
+    schema="$(sqlite3 "$db_file" "select count(*) from pragma_table_info('Data') where name in ('srce','exmp','defn','note','wrds','grmr','tags','mark','refr','imag','link','cdid','type');" 2>/dev/null)"
+    [ "${schema:-0}" = 13 ] || schema=0
 
-        printf 'COMMIT;\n'
+    mapfile -t _lrows < <(sqlite3 -separator $'\t' "$db_file" "select rowid,list from learning order by rowid;" 2>/dev/null)
+    mapfile -t _rrows < <(sqlite3 -separator $'\t' "$db_file" "select rowid,list from learnt order by rowid;" 2>/dev/null)
+    mapfile -t _drows < <(sqlite3 -separator $'\t' "$db_file" "select rowid,trgt from Data order by rowid;" 2>/dev/null)
 
-    } | sqlite3 -bail "$db_file"
+    for entry in "${_lrows[@]}" "${_rrows[@]}"; do
+        [ -n "$entry" ] || continue
+        name="${entry#*$'\t'}"
+        if [ -z "$name" ]; then
+            REBUILD_LEARNING_RESULT="inconsistent"
+            REBUILD_LEARNING_MESSAGE="state row without a name"
+            return 1
+        fi
+        _state_counts["$name"]=$(( ${_state_counts["$name"]:-0} + 1 ))
+    done
+    for entry in "${_drows[@]}"; do
+        [ -n "$entry" ] || continue
+        name="${entry#*$'\t'}"
+        _data_counts["$name"]=$(( ${_data_counts["$name"]:-0} + 1 ))
+    done
+
+    # A state name must have the same number of Data occurrences. This detects
+    # orphan state rows and state/Data loss without assuming a rowid mapping.
+    for name in "${!_state_counts[@]}"; do
+        if [ "${_data_counts[$name]:-0}" != "${_state_counts[$name]}" ]; then
+            REBUILD_LEARNING_RESULT="inconsistent"
+            REBUILD_LEARNING_MESSAGE="state/Data count mismatch for ${name}"
+            return 1
+        fi
+    done
+
+    # Validate every Data row against data and keep existing rowids untouched.
+    for entry in "${_drows[@]}"; do
+        [ -n "$entry" ] || continue
+        did="${entry%%$'\t'*}"; name="${entry#*$'\t'}"
+        if [ "$schema" = 13 ]; then
+            if [ "$_has_line" != 1 ]; then
+                REBUILD_LEARNING_RESULT="inconsistent"
+                REBUILD_LEARNING_MESSAGE="data-line resolver is unavailable"
+                return 1
+            fi
+            _pos="$(note_data_line_from_rowid "$did" 2>/dev/null)"
+            _rc=$?
+            if [ "$_rc" -ne 0 ] || ! [[ "$_pos" =~ ^[0-9]+$ ]]; then
+                REBUILD_LEARNING_RESULT="inconsistent"
+                REBUILD_LEARNING_MESSAGE="Data/data correspondence is ambiguous for ${name}"
+                return 1
+            fi
+            _text="$(sed -n "${_pos}p" "$data" 2>/dev/null)"
+            if ! declare -F _note_line_matches_data_row >/dev/null 2>&1 || \
+               ! _note_line_matches_data_row "$_text" "$did"; then
+                REBUILD_LEARNING_RESULT="inconsistent"
+                REBUILD_LEARNING_MESSAGE="Data/data correspondence is inconsistent for ${name}"
+                return 1
+            fi
+        fi
+    done
+
+    # Unique state name: preserve row/list and confirm via existing resolver.
+    # Multi-homonym groups are preserved by count; no individual assignment is
+    # invented and no metadata is touched.
+    for entry in "${_lrows[@]}"; do
+        [ -n "$entry" ] || continue
+        sid="${entry%%$'\t'*}"; name="${entry#*$'\t'}"
+        if [ "${_state_counts[$name]}" -eq 1 ]; then
+            did="$(note_data_rowid 1 "$sid" 2>/dev/null)"
+            _rc=$?
+            if [ "$_rc" -ne 0 ] || ! [[ "$did" =~ ^[0-9]+$ ]]; then
+                REBUILD_LEARNING_RESULT="inconsistent"
+                REBUILD_LEARNING_MESSAGE="Learning row ${sid} has ambiguous or missing Data identity"
+                return 1
+            fi
+        fi
+    done
+    for entry in "${_rrows[@]}"; do
+        [ -n "$entry" ] || continue
+        rid="${entry%%$'\t'*}"; name="${entry#*$'\t'}"
+        if [ "${_state_counts[$name]}" -eq 1 ]; then
+            did="$(note_data_rowid 2 "$rid" 2>/dev/null)"
+            _rc=$?
+            if [ "$_rc" -ne 0 ] || ! [[ "$did" =~ ^[0-9]+$ ]]; then
+                REBUILD_LEARNING_RESULT="inconsistent"
+                REBUILD_LEARNING_MESSAGE="Learned row ${rid} has ambiguous or missing Data identity"
+                return 1
+            fi
+        fi
+    done
+
+    # Data names with no state: only a unique name can be incorporated.
+    # Homonym groups without state are ambiguous and are not guessed.
+    sql=$'BEGIN;\n'
+    for entry in "${_drows[@]}"; do
+        [ -n "$entry" ] || continue
+        did="${entry%%$'\t'*}"; name="${entry#*$'\t'}"
+        [ "${_state_counts[$name]:-0}" -eq 0 ] || continue
+        if [ "${_data_counts[$name]:-0}" -ne 1 ]; then
+            REBUILD_LEARNING_RESULT="ambiguous"
+            REBUILD_LEARNING_MESSAGE="Data name ${name} has no state and multiple occurrences"
+            return 1
+        fi
+        origin="$(sqlite3 "$db_file" "select origin from Learned_origin where note='${name//\'/\'\'}';" 2>/dev/null)"
+        if [ "$mast" = "TRUE" ] && [ -z "$origin" ]; then
+            sql+="INSERT INTO learning (list) VALUES ('${name//\'/\'\'}');"
+            sql+=$'\n'
+        else
+            sql+="INSERT INTO learnt (list) VALUES ('${name//\'/\'\'}');"
+            sql+=$'\n'
+        fi
+        _additions=$((_additions+1))
+    done
+
+    if [ "$_additions" -eq 0 ]; then
+        REBUILD_LEARNING_RESULT="nochange"
+        REBUILD_LEARNING_MESSAGE=""
+        return 0
+    fi
+    sql+="COMMIT;"
+    sql+=$'\n'
+    printf '%s' "$sql" | sqlite3 -bail "$db_file" >/dev/null 2>&1
+    if [ $? -ne 0 ]; then
+        REBUILD_LEARNING_RESULT="error"
+        REBUILD_LEARNING_MESSAGE="transaction failed; no changes were committed"
+        return 2
+    fi
+    REBUILD_LEARNING_RESULT="completed"
+    REBUILD_LEARNING_MESSAGE="added ${_additions} state row(s)"
+    return 0
 }
 
 function nmfile() {
@@ -389,6 +547,44 @@ function check_err() {
 }
 
 
+# Clasificación canónica de topics mostrada en la UI (Fresh/Familiar/Mastered).
+# Fresh: 0-3 revisiones; Familiar: 4-8; Mastered: stts=2 o >=9 revisiones.
+# Los estados 0/12 son inactivos; 11/13/14 no son topics clasificables.
+function topic_level_from_values() {
+    local stts="$1" count="$2"
+    case "$stts" in ''|*[!0-9]*) printf 'unclassified'; return 0 ;; esac
+    case "$stts" in 0|12) printf 'inactive'; return 0 ;; esac
+    if [ "$stts" -lt 1 ] || [ "$stts" -gt 10 ]; then
+        printf 'unclassified'; return 0
+    fi
+    case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    [ "$count" -gt 9 ] && count=9
+    if [ "$stts" = 2 ] || [ "$count" -ge 9 ]; then
+        printf 'mastered'
+    elif [ "$count" -ge 4 ]; then
+        printf 'familiar'
+    else
+        printf 'fresh'
+    fi
+}
+
+# Clasifica un topic leyendo sus fuentes autoritativas: .conf/stts y reviews.
+function topic_level() {
+    local topic="$1" base="${2:-$DM_tl}" dir stts count
+    [ -n "$topic" ] && [ -n "$base" ] || { printf 'unclassified'; return 0; }
+    dir="$base/$topic/.conf"
+    stts="$(sed -n '1p' "$dir/stts" 2>/dev/null)"
+    case "$stts" in ''|*[!0-9]*) printf 'unclassified'; return 0 ;; esac
+    case "$stts" in 0|12) printf 'inactive'; return 0 ;; esac
+    if [ "$stts" -lt 1 ] || [ "$stts" -gt 10 ]; then
+        printf 'unclassified'; return 0
+    fi
+    count="$(sqlite3 "$dir/tpc" "select * from reviews;" 2>/dev/null \
+        | tr '|' '\n' | grep -c '[^[:space:]]')"
+    [ -n "$count" ] || count=0
+    topic_level_from_values "$stts" "$count"
+}
+
 function calculate_review() {
     source "$DS/default/sets.cfg"
     export DC_tlt="$DM_tl/${1}/.conf"
@@ -427,4 +623,227 @@ function calculate_review() {
     fi
 
     return 0
+}
+
+# --- Identidad de fila para notas homónimas (D1-D3) ------------------------
+# No introduce UID ni cambia el esquema: usa el rowid ya existente de la
+# tabla de estado seleccionada (learning/learnt) y lo corresponde con una fila
+# de Data. La correspondencia se resuelve por nombre y orden de rowid de las
+# filas de estado (learning/learnt) frente al orden de Data. Data y data se
+# mantienen alineados por la posición derivada del rowid de Data; nunca se
+# asume directamente que rowid == línea de data.
+
+note_state_rowid() { # $1=list(1|2) $2=pos
+    local _list="${1}" _pos="${2}" _tbl
+    case "${_list}" in
+        1) _tbl=learning ;;
+        2) _tbl=learnt ;;
+        *) return 1 ;;
+    esac
+    [[ "${_pos}" =~ ^[0-9]+$ ]] && [ "${_pos}" -ge 1 ] || return 1
+    sqlite3 "$DC_tlt/tpc" \
+        "select rowid from ${_tbl} order by rowid limit 1 offset $((_pos-1));" \
+        2>/dev/null
+}
+
+_note_line_matches_data_row() { # $1=line $2=Data rowid
+    local _line="$1" _did="$2" _k _v _needle
+    [[ "${_did}" =~ ^[0-9]+$ ]] || return 1
+    for _k in trgt srce exmp defn note wrds grmr tags mark refr imag link cdid type; do
+        _v="$(sqlite3 "$DC_tlt/tpc" "select ${_k} from Data where rowid=${_did};" 2>/dev/null)"
+        printf -v _needle '%s{%s}' "${_k}" "${_v}"
+        grep -Fq -- "${_needle}" <<< "${_line}" || return 1
+    done
+    return 0
+}
+
+note_data_rowid() { # $1=list(1|2) $2=state rowid
+    # Resolución estricta: identidad exacta o eliminación inequívoca.
+    # No se elige "la primera libre" cuando hay más de una ocurrencia posible.
+    local _list="${1}" _sid="${2}" _tbl _name _name_sql _did _result=""
+    local -a _dids=() _lids=() _rids=() _used=()
+    local -A _map=()
+    local _rid _pick _unassigned_l=0 _unused=0 _k
+    NOTE_IDENTITY_STATUS=""
+    case "${_list}" in
+        1) _tbl=learning ;;
+        2) _tbl=learnt ;;
+        *) NOTE_IDENTITY_STATUS=missing; return 1 ;;
+    esac
+    [[ "${_sid}" =~ ^[0-9]+$ ]] || { NOTE_IDENTITY_STATUS=missing; return 1; }
+    _name="$(sqlite3 "$DC_tlt/tpc" "select list from ${_tbl} where rowid=${_sid};" 2>/dev/null)"
+    [ -n "${_name}" ] || { NOTE_IDENTITY_STATUS=missing; return 1; }
+    _name_sql="${_name//\'/\'\'}"
+    mapfile -t _dids < <(sqlite3 "$DC_tlt/tpc" \
+        "select rowid from Data where trgt='${_name_sql}' order by rowid;" 2>/dev/null)
+    [ "${#_dids[@]}" -gt 0 ] || { NOTE_IDENTITY_STATUS=missing; return 1; }
+    mapfile -t _lids < <(sqlite3 "$DC_tlt/tpc" \
+        "select rowid from learning where list='${_name_sql}' order by rowid;" 2>/dev/null)
+    mapfile -t _rids < <(sqlite3 "$DC_tlt/tpc" \
+        "select rowid from learnt where list='${_name_sql}' order by rowid;" 2>/dev/null)
+
+    # Inconsistencia estructural: huérfanas o faltantes.
+    if [ $(( ${#_lids[@]} + ${#_rids[@]} )) -ne "${#_dids[@]}" ]; then
+        NOTE_IDENTITY_STATUS=inconsistent
+        return 3
+    fi
+
+    # Con varias ocurrencias, Data y data deben conservar la misma secuencia.
+    if [ "${#_dids[@]}" -gt 1 ]; then
+        local _p _line
+        for _did in "${_dids[@]}"; do
+            _p="$(sqlite3 "$DC_tlt/tpc" "select count(*) from Data where rowid<=${_did};" 2>/dev/null)"
+            _line="$(sed -n "${_p}p" "${DC_tlt}/data" 2>/dev/null)"
+            if ! _note_line_matches_data_row "${_line}" "${_did}"; then
+                NOTE_IDENTITY_STATUS=inconsistent
+                return 3
+            fi
+        done
+    fi
+
+    # Coincidencia exacta para Learning (su rowid de alta suele ser el de Data).
+    for _rid in "${_lids[@]}"; do
+        for _did in "${_dids[@]}"; do
+            [ -z "${_used[$_did]:-}" ] || continue
+            if [ "${_did}" = "${_rid}" ]; then
+                _used["${_did}"]=1
+                _map["L:${_rid}"]="${_did}"
+                break
+            fi
+        done
+    done
+
+    if [ "${_list}" = 1 ]; then
+        if [ -n "${_map[L:${_sid}]:-}" ]; then
+            NOTE_IDENTITY_STATUS=ok
+            printf '%s' "${_map[L:${_sid}]}"
+            return 0
+        fi
+        # Caso inequívoco por nombre único.
+        if [ "${#_lids[@]}" -eq 1 ] && [ "${#_rids[@]}" -eq 0 ] && [ "${#_dids[@]}" -eq 1 ]; then
+            NOTE_IDENTITY_STATUS=ok
+            printf '%s' "${_dids[0]}"
+            return 0
+        fi
+        # Eliminación inequívoca: sólo queda una fila Learning y una Data.
+        for _rid in "${_lids[@]}"; do
+            [ -n "${_map[L:${_rid}]:-}" ] || _unassigned_l=$((_unassigned_l+1))
+        done
+        for _did in "${_dids[@]}"; do
+            [ -z "${_used[$_did]:-}" ] && _unused=$((_unused+1))
+        done
+        if [ "${#_rids[@]}" -eq 0 ] && [ "${_unassigned_l}" -eq 1 ] && [ "${_unused}" -eq 1 ]; then
+            for _did in "${_dids[@]}"; do
+                [ -z "${_used[$_did]:-}" ] && _result="${_did}"
+            done
+            NOTE_IDENTITY_STATUS=ok
+            printf '%s' "${_result}"
+            return 0
+        fi
+        NOTE_IDENTITY_STATUS=ambiguous
+        return 2
+    fi
+
+    # Learned: sólo se resuelve si todas las Learning tienen identidad exacta y
+    # queda exactamente una fila Data para una fila Learned.
+    for _rid in "${_lids[@]}"; do
+        [ -n "${_map[L:${_rid}]:-}" ] || { NOTE_IDENTITY_STATUS=ambiguous; return 2; }
+    done
+    for _did in "${_dids[@]}"; do
+        [ -z "${_used[$_did]:-}" ] && _result="${_did}"
+        [ -z "${_used[$_did]:-}" ] && _unused=$((_unused+1))
+    done
+    if [ "${#_rids[@]}" -eq 1 ] && [ "${_unused}" -eq 1 ]; then
+        NOTE_IDENTITY_STATUS=ok
+        printf '%s' "${_result}"
+        return 0
+    fi
+    NOTE_IDENTITY_STATUS=ambiguous
+    return 2
+}
+
+note_data_line_from_rowid() { # $1=Data rowid
+    local _did="${1}" _trgt _cdid _pos _line _dup _n
+    local -a _cand=() _matched=()
+    NOTE_DATA_LINE_STATUS=""
+    [[ "${_did}" =~ ^[0-9]+$ ]] || { NOTE_DATA_LINE_STATUS=missing; return 1; }
+    _trgt="$(sqlite3 "$DC_tlt/tpc" "select trgt from Data where rowid=${_did};" 2>/dev/null)"
+    _cdid="$(sqlite3 "$DC_tlt/tpc" "select cdid from Data where rowid=${_did};" 2>/dev/null)"
+    [ -n "${_trgt}" ] || { NOTE_DATA_LINE_STATUS=missing; return 1; }
+    _dup="$(sqlite3 "$DC_tlt/tpc" \
+        "select count(*) from Data where trgt='${_trgt//\'/\'\'}' and cdid='${_cdid//\'/\'\'}';" \
+        2>/dev/null)"
+    case "${_dup}" in ''|*[!0-9]*) _dup=1 ;; esac
+    if [ "${_dup}" -gt 1 ]; then
+        NOTE_DATA_LINE_STATUS=ambiguous
+        return 2
+    fi
+    _pos="$(sqlite3 "$DC_tlt/tpc" "select count(*) from Data where rowid<=${_did};" 2>/dev/null)"
+    _line="$(sed -n "${_pos}p" "${DC_tlt}/data" 2>/dev/null)"
+    [ -n "${_line}" ] || _line="$(sed -n "${_pos}p" "${DC_tlt}/data" 2>/dev/null)"
+    if _note_line_matches_data_row "${_line}" "${_did}"; then
+        NOTE_DATA_LINE_STATUS=ok
+        printf '%s\n' "${_pos}"
+        return 0
+    fi
+    # Recuperación alternativa: sólo un candidato demostrable.
+    mapfile -t _cand < <(grep -Fn -- "trgt{${_trgt}}" "${DC_tlt}/data" 2>/dev/null | cut -d: -f1)
+    for _n in "${_cand[@]}"; do
+        _line="$(sed -n "${_n}p" "${DC_tlt}/data" 2>/dev/null)"
+        [ -n "${_cdid}" ] && ! grep -Fq -- "cdid{${_cdid}}" <<< "${_line}" && continue
+        _note_line_matches_data_row "${_line}" "${_did}" && _matched+=("${_n}")
+    done
+    if [ "${#_matched[@]}" -eq 1 ]; then
+        NOTE_DATA_LINE_STATUS=ok
+        printf '%s\n' "${_matched[0]}"
+        return 0
+    fi
+    if [ "${#_matched[@]}" -gt 1 ]; then
+        NOTE_DATA_LINE_STATUS=ambiguous
+        return 2
+    fi
+    # Último recurso: un único candidato por trgt+cdid (cdid ya verificado único).
+    _n=0
+    for _c in "${_cand[@]}"; do
+        _line="$(sed -n "${_c}p" "${DC_tlt}/data" 2>/dev/null)"
+        [ -z "${_cdid}" ] || grep -Fq -- "cdid{${_cdid}}" <<< "${_line}" || continue
+        _n=$((_n+1)); _result="${_c}"
+    done
+    if [ "${_n}" -eq 1 ]; then
+        NOTE_DATA_LINE_STATUS=ok
+        printf '%s\n' "${_result}"
+        return 0
+    fi
+    if [ "${_n}" -gt 1 ]; then NOTE_DATA_LINE_STATUS=ambiguous; return 2; fi
+    NOTE_DATA_LINE_STATUS=inconsistent
+    return 3
+}
+
+data_update_row() { # $1=Data rowid, resto = mismos argumentos que data_update
+    local _rid="${1}"; shift
+    local _trgt="${1}" _srce="${2}" _exmp="${3}" _defn="${4}" _note="${5}"
+    local _wrds="${6}" _grmr="${7}" _tags="${8}" _mark="${9}" _refr="${10}"
+    local _imag="${11}" _link="${12}" _cdid="${13}" _type="${14}"
+    [[ "${_rid}" =~ ^[0-9]+$ ]] || return 1
+    [ "$(sqlite3 "$DC_tlt/tpc" "select count(*) from Data where rowid=${_rid};" 2>/dev/null)" = 1 ] || return 1
+    _trgt="${_trgt//\'/\'\'}"  _srce="${_srce//\'/\'\'}"
+    _exmp="${_exmp//\'/\'\'}"  _defn="${_defn//\'/\'\'}"
+    _note="${_note//\'/\'\'}"  _wrds="${_wrds//\'/\'\'}"
+    _grmr="${_grmr//\'/\'\'}"  _tags="${_tags//\'/\'\'}"
+    _mark="${_mark//\'/\'\'}"  _refr="${_refr//\'/\'\'}"
+    _imag="${_imag//\'/\'\'}"  _link="${_link//\'/\'\'}"
+    _cdid="${_cdid//\'/\'\'}"  _type="${_type//\'/\'\'}"
+    sqlite3 "$DC_tlt/tpc" "pragma busy_timeout=500;
+    UPDATE Data SET trgt='${_trgt}',srce='${_srce}',exmp='${_exmp}',defn='${_defn}',
+    note='${_note}',wrds='${_wrds}',grmr='${_grmr}',tags='${_tags}',
+    mark='${_mark}',refr='${_refr}',imag='${_imag}',link='${_link}',
+    cdid='${_cdid}',type='${_type}'
+    WHERE rowid=${_rid};"
+}
+
+data_delete_row() { # $1=Data rowid
+    local _rid="${1}"
+    [[ "${_rid}" =~ ^[0-9]+$ ]] || return 1
+    [ "$(sqlite3 "$DC_tlt/tpc" "select count(*) from Data where rowid=${_rid};" 2>/dev/null)" = 1 ] || return 1
+    sqlite3 "$DC_tlt/tpc" "pragma busy_timeout=500; DELETE FROM Data WHERE rowid=${_rid};"
 }

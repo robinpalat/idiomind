@@ -1653,3 +1653,15 @@ msgstr "palavra"
 
 msgid "words"
 msgstr "palavras"
+
+msgid "Current status"
+msgstr "Estado atual"
+
+msgid "Spaced repetition stages"
+msgstr "Etapas de repetição espaçada"
+
+msgid "topic"
+msgstr "tópico"
+
+msgid "Notes activity"
+msgstr "Atividade de notas"

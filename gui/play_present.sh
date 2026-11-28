@@ -29,6 +29,11 @@ if [ -n "${__GUI_PLAY_PRESENT_SH:-}" ]; then
 fi
 __GUI_PLAY_PRESENT_SH=1
 
+if [ -r "${DS:-/usr/share/idiomind}/ifs/grmr.sh" ]; then
+    # shellcheck source=/dev/null
+    source "${DS:-/usr/share/idiomind}/ifs/grmr.sh"
+fi
+
 # ----------------------------------------------------------------------------
 # Configuración visual
 # ----------------------------------------------------------------------------
@@ -197,12 +202,36 @@ pp_scale_dims() {  # $1 w $2 h $3 maxw $4 maxh
     echo "$(( w * s / 1000 )) $(( h * s / 1000 ))"
 }
 
+pp_grammar_enabled() {
+    declare -F grmr_language_supported >/dev/null 2>&1 || return 1
+    [ "$(sqlite3 "${cfgdb:-}" "select gramr from opts;" 2>/dev/null)" = TRUE ] || return 1
+    grmr_language_supported "${lgt:-${tlng:-}}"
+}
+
+# TARGET en Pango: usa el módulo GRMR cuando gramr está activo y no hay un
+# color de práctica que deba prevalecer.
+pp_target_markup() {  # $1 target $2 grmr $3 color
+    local tgt="$1" g="${2:-}" color="$3" markup=""
+
+    if [ -n "$g" ] && [ "$color" = "$PP_C_DEFECTO" ] && pp_grammar_enabled && \
+       declare -F grmr_render_pango >/dev/null 2>&1; then
+        markup="$(grmr_render_pango "$tgt" "$g")"
+        if [ -n "$markup" ]; then
+            printf '%s' "$markup"
+            return 0
+        fi
+    fi
+    pp_xml_escape "$tgt"
+}
+
 # Lienzo completo con imagen + TARGET + SOURCE.
 # Pango envuelve el texto en 'text_maxw' (-size ANCHOx). El bloque se mide de
 # verdad (TARGET y SOURCE por separado) y el lienzo crece para centrarlo.
-pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 color source]
+pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 color source] [$7 grmr]
     local tgt="$1" src="$2" color="$3" img="$4" out="$5"
-    local src_color="${6:-$PP_FG_SOURCE}"
+    local src_color="${6:-$PP_FG_SOURCE}" grmr="${7:-}"
+    local tgt_markup
+    tgt_markup="$(pp_target_markup "$tgt" "$grmr" "$color")"
     [ -f "$PP_DIR/bg.png" ] || convert -size "${PP_SCREEN_W}x${PP_SCREEN_H}" xc:"$PP_BG" "$PP_DIR/bg.png" 2>/dev/null
     local w=$PP_CANVAS_W
     local margin=$(( w * PP_MARGIN_PCT / 100 ))
@@ -240,7 +269,7 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
         [ "$spacer_pt" -gt 8 ] && spacer_pt=8
         read -r _lw line_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">Xg</span>")"
         [ "$line_h" -lt 1 ] && line_h=1
-        read -r target_w target_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$tgt")</span>" "$text_maxw")"
+        read -r target_w target_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$tgt_markup</span>" "$text_maxw")"
         read -r source_w source_h <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$src")</span>" "$text_maxw")"
         read -r _lw spacer_h <<< "$(pp_pango_measure "<span font=\"Sans $spacer_pt\">&#160;</span>")"
         [ "$spacer_h" -lt 0 ] && spacer_h=0
@@ -265,7 +294,7 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
 
     # Render final del bloque combinado (Pango envuelve en text_maxw).
     local markup
-    markup="<span font=\"Sans Bold $ft\" color=\"$color\">$(pp_xml_escape "$tgt")</span>"
+    markup="<span font=\"Sans Bold $ft\" color=\"$color\">$tgt_markup</span>"
     markup+="&#10;<span font=\"Sans $spacer_pt\">&#160;</span>"
     markup+="&#10;<span font=\"Sans $fs\" color=\"$src_color\" font_style=\"italic\">$(pp_xml_escape "$src")</span>"
     convert -size ${text_maxw}x -background none pango:"$markup" "$PP_DIR/bloque.png" 2>/dev/null
@@ -429,8 +458,8 @@ play_present_open() {
     return 0
 }
 
-play_present_update() {  # $1 target $2 source $3 icono [$4 "target" = oculta source]
-    local trgt="$1" srce="$2" icon="${3:-}" mode="${4:-}"
+play_present_update() {  # $1 target $2 source $3 icono [$4 "target" = oculta source] [$5 grmr]
+    local trgt="$1" srce="$2" icon="${3:-}" mode="${4:-}" grmr="${5:-}"
     pp_is_active || return 1
     # chng.sh es un proceso independiente de bcle.sh: hay que recalcular la
     # geometria de pantalla aqui, o el lienzo queda con la anchura y los
@@ -442,7 +471,7 @@ play_present_update() {  # $1 target $2 source $3 icono [$4 "target" = oculta so
     canvas="$PP_DIR/canvas.png"
     [ "$mode" = "target" ] && src_color="$PP_BG"
 
-    pp_compose "$trgt" "$srce" "$color" "$icon" "$canvas" "$src_color" || return 1
+    pp_compose "$trgt" "$srce" "$color" "$icon" "$canvas" "$src_color" "$grmr" || return 1
 
     # Sin FormFeed: el modelo no se vacia y TARGET no parpadea al aparecer
     # SOURCE. --limit=1 descarta la fila anterior al insertar la nueva.
@@ -467,10 +496,10 @@ play_present_cancel_staged() {
 # alterar la geometria) y SOURCE a los PP_SOURCE_DELAY segundos. El audio no
 # se toca ni se espera: NOTE_INTERVAL (loop) controla la nota siguiente.
 play_present_update_staged() {
-    local trgt="$1" srce="$2" icon="${3:-}" seq
+    local trgt="$1" srce="$2" icon="${3:-}" grmr="${4:-}" seq
     pp_is_active || return 1
     play_present_cancel_staged
-    play_present_update "$trgt" "$srce" "$icon" target || return 1
+    play_present_update "$trgt" "$srce" "$icon" target "$grmr" || return 1
     [ -n "$srce" ] || return 0
 
     seq="$(date +%s%N)-$$-$RANDOM"
@@ -481,7 +510,7 @@ play_present_update_staged() {
         sleep "${PP_SOURCE_DELAY:-2}"
         [ "$(cat "$PP_DIR/source_seq" 2>/dev/null)" = "$seq" ] || exit 0
         [ "$(< "$PP_DT/playlck" 2>/dev/null)" != 0 ] || exit 0
-        play_present_update "$trgt" "$srce" "$icon"
+        play_present_update "$trgt" "$srce" "$icon" "" "$grmr"
     ) &
     PP_SOURCE_PID=$!
     return 0
