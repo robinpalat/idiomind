@@ -1183,7 +1183,7 @@ function decide_group() {
         cleanups ./$active_practice.df; export plus$active_practice=""
     fi
     
-    info="$(gettext "Left")  <b><big>$left</big></b>    $(gettext "Learnt")  <b><big>$count_learnt</big></b>    $(gettext "I know it")  <b><big>$count_easy</big></b>    $(gettext "Learning")  <b><big>$count_learn</big></b>    $(gettext "Difficult")  <b><big>$count_hard</big></b>"
+    info="$(gettext "Left")  <b><big>$left</big></b>    $(gettext "Learned")  <b><big>$count_learnt</big></b>    $(gettext "I know it")  <b><big>$count_easy</big></b>    $(gettext "Learning")  <b><big>$count_learn</big></b>    $(gettext "Difficult")  <b><big>$count_hard</big></b>"
     
     optns=$(yad --form --title="$(gettext "Learning Mode")" \
     --window-icon=$DS/images/logo.png \
@@ -1430,14 +1430,14 @@ function strt() {
             declare congr${icon}="<span font_desc='Arial Bold 12'>  —  $(gettext "Test completed") </span>"
             echo 21 > ".${icon}"
         fi
-		info="<span font_desc='Arial Bold  11'>$(gettext "Congratulations!")</span>\n<b><small>$(gettext "Learning")</small> <b>${global_learn}</b>    <small>$(gettext "Difficult")</small> <b>${global_hard}</b>    <small>$(gettext "Learnt")</small> <b>${global_learnt}</b></b>"
+		info="<span font_desc='Arial Bold  11'>$(gettext "Congratulations!")</span>\n<b><small>$(gettext "Learning")</small> <b>${global_learn}</b>    <small>$(gettext "Difficult")</small> <b>${global_hard}</b>    <small>$(gettext "Learned")</small> <b>${global_learnt}</b></b>"
         [ -n "${active_practice:-}" ] && export plus$active_practice=""
         [ -n "${active_practice:-}" ] && declare label_count_${active_practice}=""
         count_seccion_active_practice=""
 
     else
 
-		info=" <b><small>$(gettext "Learning")</small> <b>${global_learn}</b>    <small>$(gettext "Difficult")</small> <b>${global_hard}</b>    <small>$(gettext "Learnt")</small> <b>${global_learnt}</b></b>  "
+		info=" <b><small>$(gettext "Learning")</small> <b>${global_learn}</b>    <small>$(gettext "Difficult")</small> <b>${global_hard}</b>    <small>$(gettext "Learned")</small> <b>${global_learnt}</b></b>  "
 		if [ "${1}" = 2 ] && [ -n "${active_practice:-}" ]; then
 			declare label_count_${active_practice}=""
 		fi

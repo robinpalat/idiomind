@@ -9,8 +9,8 @@ echo -e "\n--- checking lists..."
 while read -r tpc; do
     dir="$DM_tl/${tpc}/.conf"; unset stts tpc
     stts=$(sed -n 1p "${dir}/stts")
-    if [ ${stts} != 0 ]; then
-        mv -f "${dir}/stts"  "${dir}/stts.bk"; echo 0 > "${dir}/stts"
+    if [[ "$stts" =~ ^[0-9]+$ ]] && [ "$stts" != 0 ]; then
+        mv -f "${dir}/stts" "${dir}/stts.bk"; echo 0 > "${dir}/stts"
     fi
 done < <(cd "$DM_tl"; find ./ -maxdepth 1 -mtime +80 -type d \
 -not -path '*/\.*' -exec ls -tNd {} + |sed 's|\./||g;/^$/d')
@@ -30,7 +30,7 @@ words=$(grep -o -P '(?<=w1.).*(?=\.w1)' "${log}" \
 sentences=$(grep -o -P '(?<=s1.).*(?=\.s1)' "${log}" \
 |awk -F'|' '{delete u; for (i=1; i<=NF; i++) if ($i != "" && !u[$i]++) print $i}' \
 |sort |uniq -c |sort -n -r |sed 's/ \+/ /g')
-topics="$(cdb "${shrdb}" 5 topics|head -n30)"
+topics="$(cdb "${shrdb}" 5 topics)"
 dir="$DM_tl/"
 
 for n in {1..100}; do
@@ -91,7 +91,7 @@ while IFS= read -r tpc; do
     #
     # Read topic state.
     #
-    stts=$(<"$cnfg_dir/stts")
+    stts=$(sed -n 1p "$cnfg_dir/stts")
 
     #
     # Load SQLite lists into associative arrays.
@@ -371,7 +371,7 @@ while IFS= read -r tpc; do
     # (equivale al chk mostrado en el índice). Vacuidad preservada:
     # learn_count==len_auto ∧ item_count>0.
     case "$stts" in
-        1|2|5|6)
+        1|5|6)
             len_auto=0
             for item in "${!learn_set[@]}"; do
                 [ "${manual_set[$item]+_}" ] && continue
@@ -420,6 +420,7 @@ echo -e "\tlists ok"
 # un rm aquí borraría el historial que alimenta el auto-marcado.
 touch "$log"
 "$DS/mngr.sh" mkmn 1 &
+"$DS/ifs/extensions/start/update_tasks.sh" >/dev/null 2>&1 || :
 cleanups "$items"
 f_lock 3 "$DT/co_lk"
 

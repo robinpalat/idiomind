@@ -585,44 +585,165 @@ function topic_level() {
     topic_level_from_values "$stts" "$count"
 }
 
+# Calcula el estado temporal de revisión de un topic.
+#
+# Contrato:
+#   - count_date_reviews = número de fechas de revisión válidas y compactadas.
+#   - date_review        = última fecha válida (MM/DD/YYYY).
+#   - TM                 = días completos transcurridos desde date_review.
+#   - days_to_review     = duración del intervalo actual (notice[count]).
+#   - days_remaining     = días que faltan para la próxima revisión.
+#   - days_to_review_porcent = 100 * TM / days_to_review.
+#
+# Repara fechas inválidas, huecos y valores fuera de rango sin abortar el
+# proceso. No cambia el modelo de intervalos ni el criterio de dominio.
+# Devuelve "nuevo_stts tabla_T" para el estado de revisión y porcentaje dados.
+# Tabla vacía = sin tarea. No escribe nada; sólo aplica la regla de promoción.
+function review_promotion_for_state() {
+    local stts="${1:-}" percent="${2:-0}" new_stts=""
+    case "$stts" in ''|*[!0-9]*) return 1 ;; esac
+    case "$percent" in ''|*[!0-9]*) percent=0 ;; esac
+    case "$stts" in
+        3|4)
+            if [ "$percent" -ge 100 ]; then
+                new_stts=$((stts + 4))
+                printf '%s T1\n' "$new_stts"
+            fi
+            ;;
+        7|8)
+            if [ "$percent" -ge 150 ]; then
+                new_stts=$((stts + 2))
+                printf '%s T2\n' "$new_stts"
+            else
+                printf '%s T3\n' "$stts"
+            fi
+            ;;
+        9|10)
+            printf '%s T4\n' "$stts"
+            ;;
+    esac
+}
+
+# T7: un topic 5/6 cuyo .conf lleva más de 20 días sin actividad.
+# $1 = fecha de mtime YYYY-MM-DD; $2 = hoy YYYYMMDD.
+function review_finalize_due() {
+    local datedir="${1:-}" tdate="${2:-}" cdate
+    [ -n "$datedir" ] && [ -n "$tdate" ] || return 1
+    case "$tdate" in ''|*[!0-9]*) return 1 ;; esac
+    cdate="$(date -d "${datedir} 12:00:00" +%Y%m%d 2>/dev/null)" || return 1
+    case "$cdate" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((tdate - cdate)) -gt 20 ]
+}
+
 function calculate_review() {
     source "$DS/default/sets.cfg"
     export DC_tlt="$DM_tl/${1}/.conf"
 
-    count_date_reviews="$(tpc_db 5 reviews | grep -c '[^[:space:]]')"
+    count_date_reviews=0
+    TM=0
+    days_to_review=0
+    days_remaining=0
+    days_to_review_porcent=0
+    date_review=""
+    export count_date_reviews TM days_to_review days_remaining \
+        days_to_review_porcent date_review
 
-    if [ "${count_date_reviews}" -ge 1 ]; then
+    local _today_epoch _raw _i _d _epoch _idx _interval _row_id
+    local -a _fields=() _raw_dates=() _good=()
+    local _raw_nonempty=0 _compact=0
 
-        date_review="$(tpc_db 1 reviews "date${count_date_reviews}")"
-
-        if ! [[ "${date_review}" =~ ^[0-9]{2}/[0-9]{2}/[0-9]{4}$ ]]; then
-            echo "--error: $1"
-
-            tpc_db 6 reviews
-            tpc_db 8 reviews date1 "$(date +%m/%d/%Y)"
-
-            date_review="$(tpc_db 1 reviews date1)"
-            count_date_reviews=0
-        fi
-
-        TM=$(( ( $(date -d "today 12:00:00" +%s) - $(date -d "${date_review} 12:00:00" +%s) ) / 86400 ))
-
-        days_to_review=${notice[${count_date_reviews}]}
-
-        days_remaining=$((days_to_review - TM))
-        [ "${days_remaining}" -lt 0 ] && days_remaining=0
-
-        days_to_review_porcent=$((100*TM/days_to_review))
-
-        export days_to_review
-        export days_remaining
-        export days_to_review_porcent
-        export count_date_reviews
-
-        return "${days_to_review_porcent}"
+    # El centinela final conserva los campos vacíos intermedios y finales.
+    _raw="$(sqlite3 "$DC_tlt/tpc" \
+        "select date1,date2,date3,date4,date5,date6,date7,date8,date9,date10,'__END__' from reviews limit 1;" \
+        2>/dev/null)"
+    _row_id="$(sqlite3 "$DC_tlt/tpc" "select min(rowid) from reviews;" 2>/dev/null)"
+    case "$_row_id" in ''|*[!0-9]*) _row_id="" ;; esac
+    if [ -n "$_raw" ]; then
+        IFS='|' read -r -a _fields <<< "$_raw"
+        for _i in {0..9}; do
+            _raw_dates+=("${_fields[$_i]:-}")
+            [ -n "${_fields[$_i]:-}" ] && _raw_nonempty=$((_raw_nonempty + 1))
+        done
     fi
 
-    return 0
+    # Conserva únicamente fechas con forma y calendario válidos.
+    for _d in "${_raw_dates[@]}"; do
+        [ -n "$_d" ] || continue
+        [[ "$_d" =~ ^[0-9]{2}/[0-9]{2}/[0-9]{4}$ ]] || { _compact=1; continue; }
+        _epoch="$(date -d "${_d} 12:00:00" +%s 2>/dev/null)" || { _compact=1; continue; }
+        [ -n "$_epoch" ] || { _compact=1; continue; }
+        _good+=("$_d")
+    done
+
+    # Detecta huecos: cada fecha no vacía debe ocupar su posición original.
+    for _i in {0..9}; do
+        _d="${_raw_dates[$_i]:-}"
+        [ -n "$_d" ] || continue
+        [ "$_d" = "${_good[$_i]:-}" ] || _compact=1
+    done
+    [ "${#_good[@]}" -ne "$_raw_nonempty" ] && _compact=1
+
+    # Sin fechas válidas: si había datos corruptos, el ciclo empieza hoy.
+    # Si la fila está vacía, el topic simplemente no tiene revisiones aún.
+    if [ "${#_good[@]}" -eq 0 ]; then
+        if [ "$_raw_nonempty" -gt 0 ]; then
+            _d="$(date +%m/%d/%Y)"
+            if [ -n "$_row_id" ]; then
+                sqlite3 -bail "$DC_tlt/tpc" \
+                    "update reviews set date1='${_d//\'/\'\'}', date2='', date3='', date4='', date5='', date6='', date7='', date8='', date9='', date10='' where rowid=${_row_id};" \
+                    >/dev/null 2>&1 || :
+            else
+                tpc_db 6 reviews >/dev/null 2>&1 || :
+                tpc_db 8 reviews date1 "$_d" >/dev/null 2>&1 || :
+            fi
+            _good=("$_d")
+            _compact=0
+        else
+            return 0
+        fi
+    fi
+
+    # Compacta en date1..dateN cuando había huecos o fechas inválidas.
+    if [ "$_compact" = 1 ] && [ -n "$_row_id" ]; then
+        local _n="${#_good[@]}" _v _set=""
+        for _i in {1..10}; do
+            _v=""
+            [ "$_i" -le "$_n" ] && _v="${_good[$((_i - 1))]}"
+            _v="${_v//\'/\'\'}"
+            _set+="date${_i}='${_v}',"
+        done
+        _set="${_set%,}"
+        sqlite3 -bail "$DC_tlt/tpc" \
+            "update reviews set ${_set} where rowid=${_row_id};" \
+            >/dev/null 2>&1 || :
+    fi
+
+    count_date_reviews="${#_good[@]}"
+    date_review="${_good[$((count_date_reviews - 1))]}"
+    _today_epoch="$(date -d "today 12:00:00" +%s 2>/dev/null)"
+    _epoch="$(date -d "${date_review} 12:00:00" +%s 2>/dev/null)"
+    case "$_today_epoch" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_epoch" in ''|*[!0-9]*) return 1 ;; esac
+
+    # Redondeo al día más cercano: absorbe DST y fechas futuras.
+    local _diff=$((_today_epoch - _epoch))
+    [ "$_diff" -lt 0 ] && _diff=0
+    TM=$(( (_diff + 43200) / 86400 ))
+
+    _idx="$count_date_reviews"
+    [ "$_idx" -gt 9 ] && _idx=9
+    _interval="${notice[$_idx]:-0}"
+    case "$_interval" in ''|*[!0-9]*|0) return 1 ;; esac
+
+    days_to_review="$_interval"
+    days_remaining=$((days_to_review - TM))
+    [ "${days_remaining}" -lt 0 ] && days_remaining=0
+    days_to_review_porcent=$((100 * TM / days_to_review))
+
+    export count_date_reviews TM days_to_review days_remaining \
+        days_to_review_porcent date_review
+
+    return "${days_to_review_porcent}"
 }
 
 # --- Identidad de fila para notas homónimas (D1-D3) ------------------------

@@ -14,10 +14,11 @@
 # muestra en la columna IMG de `yad --list --listen`.
 #
 # Estructura del lienzo:
-#   - con imagen: imagen a la izquierda, TARGET y SOURCE a la derecha,
-#     con el mismo eje izquierdo e imagen centrada verticalmente.
-#   - sin imagen: TARGET y SOURCE centrados en pantalla (sin hueco lateral).
-#   - oraciones largas: reducción de fuente y ajuste de línea.
+#   - el area util se calcula desde el tamano real de pantalla y los margenes;
+#   - con imagen: imagen a la izquierda, TARGET y SOURCE a la derecha;
+#   - sin imagen: TARGET y SOURCE centrados en pantalla;
+#   - la fuente es la mayor que permite mostrar todo el contenido completo,
+#     con distribucion de palabras segun el ancho disponible.
 #
 # El color de TARGET reproduce exactamente la regla de `colorize`
 # (log3 #AE3259, log2 #C15F27, log1 sin color por defecto).
@@ -54,11 +55,12 @@ PP_SPACER_H="${PP_SPACER_H:-15}"                  # alto real de una fila vacía
 PP_MARGIN_PCT="${PP_MARGIN_PCT:-8}"               # margen lateral (% del ancho de pantalla)
 PP_CANVAS_H_MIN="${PP_CANVAS_H_MIN:-200}"         # alto minimo del lienzo
 PP_CANVAS_VPAD="${PP_CANVAS_VPAD:-24}"            # relleno vertical alrededor del bloque
-PP_MAX_LINES="${PP_MAX_LINES:-3}"                 # objetivo de lineas para TARGET
+PP_MAX_LINES="${PP_MAX_LINES:-3}"                 # lineas preferidas (ya no es limite duro)
 PP_FONT_MIN="${PP_FONT_MIN:-16}"                  # límite absoluto inferior de fuente
+PP_FONT_GROWTH="${PP_FONT_GROWTH:-200}"            # crecimiento extra (%) bajo la altura de referencia
 PP_GAP_TEXT_IMG="${PP_GAP_TEXT_IMG:-40}"          # separacion imagen-texto
 PP_IMG_MAX_W="${PP_IMG_MAX_W:-400}"              # ancho maximo de la caja de imagen
-PP_TEXT_MIN_W="${PP_TEXT_MIN_W:-600}"             # ancho minimo del bloque de texto
+PP_TEXT_MIN_W="${PP_TEXT_MIN_W:-600}"             # ancho minimo historico (solo referencia)
 
 # Colores semánticos (idénticos a colorize)
 PP_C_NARANJA="#C15F27"
@@ -143,6 +145,34 @@ pp_compute_font_sizes() {
     [ "$PP_FONT_SOURCE_EFF" -lt 1 ] && PP_FONT_SOURCE_EFF=1
 }
 
+# Techo tipografico suave. Por encima de la altura de referencia conserva el
+# tamano historico; por debajo permite crecer de forma continua hasta el
+# limite absoluto, sin umbrales de resolucion.
+pp_font_ceiling() {
+    local ref="${PP_FONT_REF_H:-1080}"
+    local base="${PP_FONT_TARGET_EFF:-58}"
+    local cap="${PP_FONT_TARGET_CAP:-116}"
+    local h="${PP_SCREEN_H:-1080}"
+    local growth="${PP_FONT_GROWTH:-200}"
+    local fmin="${PP_FONT_MIN:-16}"
+
+    case "$ref" in ''|*[!0-9]*|0) ref=1080 ;; esac
+    case "$base" in ''|*[!0-9]*) base=58 ;; esac
+    case "$cap" in ''|*[!0-9]*) cap=116 ;; esac
+    case "$h" in ''|*[!0-9]*|0) h=1080 ;; esac
+    case "$growth" in ''|*[!0-9]*) growth=200 ;; esac
+    case "$fmin" in ''|*[!0-9]*) fmin=16 ;; esac
+    [ "$cap" -lt "$base" ] && cap="$base"
+    [ "$h" -ge "$ref" ] && { printf '%s' "$base"; return 0; }
+
+    local span=$(( (ref - h) * 1000 / ref ))
+    local extra=$(( (cap - base) * span * growth / 100000 ))
+    local ceil=$(( base + extra ))
+    [ "$ceil" -gt "$cap" ] && ceil="$cap"
+    [ "$ceil" -lt "$fmin" ] && ceil="$fmin"
+    printf '%s' "$ceil"
+}
+
 pp_screen_size() {
     local g w h
     g="$(xdotool getdisplaygeometry 2>/dev/null)"
@@ -193,6 +223,60 @@ pp_pango_measure() {  # $1 markup [$2 ancho]
     fi
 }
 
+# Token mas largo por numero de caracteres: evita que Pango recorte una
+# palabra sin espacios que no pueda envolver.
+pp_longest_token() {
+    local s="$1" word max=""
+    for word in $s; do
+        [ "${#word}" -gt "${#max}" ] && max="$word"
+    done
+    printf '%s' "$max"
+}
+
+# Prueba si una fuente cabe en el area. Deja el resultado en PP_M_*.
+pp_fit_candidate() {  # $1 ft $2 maxw $3 tgt_markup $4 src $5 token_tgt $6 token_src $7 avail_h
+    local ft="$1" maxw="$2" tgt_markup="$3" src="$4" lt="$5" ls="$6" avail_h="$7"
+    local fs spacer_pt spacer_h=0 target_h=0 source_h=0 natural_t=0 natural_s=0 _x
+    [ "$ft" -lt 1 ] && return 1
+
+    fs=$(( ft * PP_FONT_SOURCE_RATIO / 100 ))
+    [ "$fs" -lt 1 ] && fs=1
+    spacer_pt=$(( fs / 8 ))
+    [ "$spacer_pt" -lt 2 ] && spacer_pt=2
+    [ "$spacer_pt" -gt 8 ] && spacer_pt=8
+
+    read -r _x target_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$tgt_markup</span>" "$maxw")"
+    read -r _x natural_t <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$lt")</span>")"
+    case "$target_h" in ''|*[!0-9]*) target_h=0 ;; esac
+    case "$natural_t" in ''|*[!0-9]*) natural_t=0 ;; esac
+    [ "$target_h" -lt 0 ] && target_h=0
+
+    if [ -n "$src" ]; then
+        read -r _x source_h <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$src")</span>" "$maxw")"
+        if [ -n "$ls" ]; then
+            read -r _x natural_s <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$ls")</span>")"
+        fi
+        read -r _x spacer_h <<< "$(pp_pango_measure "<span font=\"Sans $spacer_pt\">&#160;</span>")"
+        case "$source_h" in ''|*[!0-9]*) source_h=0 ;; esac
+        case "$spacer_h" in ''|*[!0-9]*) spacer_h=0 ;; esac
+        case "$natural_s" in ''|*[!0-9]*) natural_s=0 ;; esac
+        [ "$source_h" -lt 0 ] && source_h=0
+        [ "$spacer_h" -lt 0 ] && spacer_h=0
+        [ "$natural_s" -lt 0 ] && natural_s=0
+    fi
+
+    PP_M_FS="$fs"
+    PP_M_SPACER_PT="$spacer_pt"
+    PP_M_TARGET_H="$target_h"
+    PP_M_SOURCE_H="$source_h"
+    PP_M_SPACER_H="$spacer_h"
+
+    [ $(( target_h + source_h + spacer_h )) -le "$avail_h" ] || return 1
+    [ "$natural_t" -le "$maxw" ] || return 1
+    [ "$natural_s" -le "$maxw" ] || return 1
+    return 0
+}
+
 # Escala proporcional de una imagen a una caja (dimensiones resultantes).
 pp_scale_dims() {  # $1 w $2 h $3 maxw $4 maxh
     local w=$1 h=$2 mw=$3 mh=$4 sw sh s
@@ -224,137 +308,215 @@ pp_target_markup() {  # $1 target $2 grmr $3 color
     pp_xml_escape "$tgt"
 }
 
-# Lienzo completo con imagen + TARGET + SOURCE.
-# Pango envuelve el texto en 'text_maxw' (-size ANCHOx). El bloque se mide de
-# verdad (TARGET y SOURCE por separado) y el lienzo crece para centrarlo.
+# Lienzo completo responsive: imagen + TARGET + SOURCE.
+# Calcula el area util, reserva espacio para imagen y texto, mide con Pango y
+# elige la mayor fuente que permite ver el contenido completo. Pango envuelve
+# las palabras en 'text_maxw'; el bloque real se verifica antes de componer.
 pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 color source] [$7 grmr]
     local tgt="$1" src="$2" color="$3" img="$4" out="$5"
     local src_color="${6:-$PP_FG_SOURCE}" grmr="${7:-}"
     local tgt_markup
     tgt_markup="$(pp_target_markup "$tgt" "$grmr" "$color")"
     [ -f "$PP_DIR/bg.png" ] || convert -size "${PP_SCREEN_W}x${PP_SCREEN_H}" xc:"$PP_BG" "$PP_DIR/bg.png" 2>/dev/null
-    local w=$PP_CANVAS_W
+
+    local w="${PP_CANVAS_W:-$PP_SCREEN_W}" h="${PP_SCREEN_H:-1080}"
+    case "$w" in ''|*[!0-9]*|0) w="${PP_SCREEN_W:-1920}" ;; esac
+    case "$h" in ''|*[!0-9]*|0) h=1080 ;; esac
+    [ "$w" -lt 1 ] && w=1920
+    [ "$h" -lt 1 ] && h=1080
+
+    # 1-2. Area util de presentacion. Los margenes nunca consumen la pantalla.
     local margin=$(( w * PP_MARGIN_PCT / 100 ))
-    local avail=$(( w - 2 * margin ))
-    local iw=0 ih=0 img_w=0 img_h=0 box_w=0 gap=$PP_GAP_TEXT_IMG
-    local text_maxw=$avail
+    [ "$margin" -lt 0 ] && margin=0
+    [ "$margin" -ge "$w" ] && margin=$(( (w - 1) / 2 ))
+    local avail_w=$(( w - 2 * margin ))
+    [ "$avail_w" -lt 1 ] && avail_w=1
 
+    local vpad=$PP_CANVAS_VPAD
+    case "$vpad" in ''|*[!0-9]*) vpad=24 ;; esac
+    [ "$vpad" -lt 0 ] && vpad=0
+    [ "$vpad" -ge "$h" ] && vpad=$(( (h - 1) / 2 ))
+    local avail_h=$(( h - 2 * vpad ))
+    [ "$avail_h" -lt 1 ] && avail_h=1
+
+    local gap=$PP_GAP_TEXT_IMG
+    case "$gap" in ''|*[!0-9]*) gap=40 ;; esac
+    [ "$gap" -lt 0 ] && gap=0
+
+    # Espacio de imagen: usa los porcentajes configurados y no amplia el
+    # original. Si la imagen dejase el texto sin ancho, se reduce la imagen.
+    local iw=0 ih=0 img_w=0 img_h=0 box_w=0 box_h=0
     if [ -n "$img" ] && [ -f "$img" ]; then
-        read -r iw ih <<< "$(identify -format '%w %h' "$img")"
-        box_w=$PP_IMG_MAX_W
-        if [ $(( avail - box_w - gap )) -lt "$PP_TEXT_MIN_W" ]; then
-            box_w=$(( avail - gap - PP_TEXT_MIN_W ))
+        local _dims
+        _dims="$(identify -format '%w %h' "$img" 2>/dev/null)"
+        read -r iw ih <<< "$_dims"
+        case "$iw" in ''|*[!0-9]*|0) iw=0 ;; esac
+        case "$ih" in ''|*[!0-9]*|0) ih=0 ;; esac
+        if [ "$iw" -gt 0 ] && [ "$ih" -gt 0 ]; then
+            box_w=$(( avail_w * PP_IMG_W_PCT / 100 ))
+            [ "$box_w" -gt "$PP_IMG_MAX_W" ] && box_w=$PP_IMG_MAX_W
+            [ "$box_w" -gt "$avail_w" ] && box_w=$avail_w
+            box_h=$(( h * PP_IMG_H_PCT / 100 ))
+            [ "$box_h" -gt "$avail_h" ] && box_h=$avail_h
+            [ "$box_h" -lt 1 ] && box_h=1
+            [ "$box_w" -lt 1 ] && box_w=0
+            if [ "$box_w" -gt 0 ]; then
+                read -r img_w img_h <<< "$(pp_scale_dims "$iw" "$ih" "$box_w" "$box_h")"
+                [ "$img_w" -gt "$iw" ] && img_w=$iw
+                [ "$img_h" -gt "$ih" ] && img_h=$ih
+                if [ $(( avail_w - img_w - gap )) -lt 1 ]; then
+                    local max_img_w=$(( avail_w - gap - 1 ))
+                    [ "$max_img_w" -lt 1 ] && max_img_w=1
+                    read -r img_w img_h <<< "$(pp_scale_dims "$iw" "$ih" "$max_img_w" "$avail_h")"
+                    [ "$img_w" -gt "$iw" ] && img_w=$iw
+                    [ "$img_h" -gt "$ih" ] && img_h=$ih
+                fi
+                [ "$img_w" -lt 1 ] && img_w=1
+                [ "$img_h" -lt 1 ] && img_h=1
+            fi
         fi
-        [ "$box_w" -lt 1 ] && box_w=0
-        text_maxw=$(( avail - box_w - gap ))
     fi
-    [ "$text_maxw" -gt "$avail" ] && text_maxw=$avail
-    [ "$text_maxw" -lt "$PP_TEXT_MIN_W" ] && text_maxw=$PP_TEXT_MIN_W
 
-    # Lienzo a altura completa: el bloque se centra dentro de el y no hace
-    # falta limpiar el modelo (ni filas de separacion) en cada actualizacion.
-    local canvas_max=$PP_SCREEN_H
+    local text_maxw
+    if [ "$img_w" -gt 0 ]; then
+        text_maxw=$(( avail_w - img_w - gap ))
+    else
+        text_maxw=$avail_w
+    fi
+    [ "$text_maxw" -gt "$avail_w" ] && text_maxw=$avail_w
+    [ "$text_maxw" -lt 1 ] && text_maxw=1
 
+    # 3-5. Mayor fuente que quepa con el texto completo. El techo conserva
+    # el tamano historico en pantallas de referencia o mayores y crece de
+    # forma continua en las menores.
     pp_compute_font_sizes
-    local ft=$PP_FONT_TARGET_EFF fs spacer_pt=2 spacer_h=0
-    local target_h=0 source_h=0 line_h=1 lines=1
-    local target_w=0 source_w=0 iter=0 nf _lw
-    while [ "$iter" -lt 4 ]; do
-        iter=$(( iter + 1 ))
-        fs=$(( ft * PP_FONT_SOURCE_RATIO / 100 ))
-        [ "$fs" -lt 1 ] && fs=1
-        # Interlinea pequena entre TARGET y SOURCE: linea invisible con una
-        # fuente menor, proporcional al tamano efectivo de SOURCE.
-        spacer_pt=$(( fs / 8 )); [ "$spacer_pt" -lt 2 ] && spacer_pt=2
-        [ "$spacer_pt" -gt 8 ] && spacer_pt=8
-        read -r _lw line_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">Xg</span>")"
-        [ "$line_h" -lt 1 ] && line_h=1
-        read -r target_w target_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$tgt_markup</span>" "$text_maxw")"
-        read -r source_w source_h <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$src")</span>" "$text_maxw")"
-        read -r _lw spacer_h <<< "$(pp_pango_measure "<span font=\"Sans $spacer_pt\">&#160;</span>")"
-        [ "$spacer_h" -lt 0 ] && spacer_h=0
-        lines=$(( (target_h + line_h - 1) / line_h ))
-        [ "$lines" -lt 1 ] && lines=1
-        if [ "$lines" -le "$PP_MAX_LINES" ] && \
-           [ $(( target_h + source_h + spacer_h + 2 * PP_CANVAS_VPAD )) -le "$canvas_max" ]; then
-            break
+    local fmin=$PP_FONT_MIN
+    case "$fmin" in ''|*[!0-9]*|0) fmin=16 ;; esac
+    local ceil
+    ceil="$(pp_font_ceiling)"
+    case "$ceil" in ''|*[!0-9]*|0) ceil=$PP_FONT_TARGET_EFF ;; esac
+    [ "$ceil" -lt "$fmin" ] && ceil="$fmin"
+
+    local lt ls ft best
+    lt="$(pp_longest_token "$tgt")"
+    ls="$(pp_longest_token "$src")"
+    local lo=$fmin hi=$ceil best=$fmin mid
+    while [ "$lo" -le "$hi" ]; do
+        mid=$(( (lo + hi) / 2 ))
+        if pp_fit_candidate "$mid" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h"; then
+            best=$mid
+            lo=$(( mid + 1 ))
+        else
+            hi=$(( mid - 1 ))
         fi
-        [ "$ft" -le "$PP_FONT_MIN" ] && break
-        nf=$(( ft * PP_MAX_LINES / lines ))
-        # Si el conjunto no cabe en el lienzo, reducir tambien por altura.
-        local max_text_h=$(( canvas_max - 2 * PP_CANVAS_VPAD ))
-        if [ $(( target_h + source_h + spacer_h )) -gt "$max_text_h" ]; then
-            local nf2=$(( ft * max_text_h / (target_h + source_h + spacer_h) ))
+    done
+    ft=$best
+    if ! pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h"; then
+        while [ "$ft" -gt 1 ]; do
+            ft=$(( ft - 1 ))
+            pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h" && break
+        done
+    fi
+    pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h" || true
+
+    # 6-7. Render y verificacion real del bloque antes de componer. Si el
+    # bounding box excede el area, se reduce la fuente y se repite.
+    local fs="${PP_M_FS:-$PP_FONT_SOURCE_EFF}" spacer_pt="${PP_M_SPACER_PT:-2}"
+    local markup block_w=1 block_h=1 bbox_x=0 bbox_y=0 bbox guard=0 nf nf2
+    while :; do
+        markup="<span font=\"Sans Bold $ft\" color=\"$color\">$tgt_markup</span>"
+        if [ -n "$src" ]; then
+            markup+="&#10;<span font=\"Sans $spacer_pt\">&#160;</span>"
+            markup+="&#10;<span font=\"Sans $fs\" color=\"$src_color\" font_style=\"italic\">$(pp_xml_escape "$src")</span>"
+        fi
+        convert -size "${text_maxw}x" -background none pango:"$markup" "$PP_DIR/bloque.png" 2>/dev/null || return 1
+        bbox="$(convert "$PP_DIR/bloque.png" -format "%@" info: 2>/dev/null)"
+        read -r block_w block_h bbox_x bbox_y <<< "$(awk -F'[x+]' '{print $1" "$2" "$3" "$4}' <<< "$bbox")"
+        case "$block_w" in ''|*[!0-9]*) block_w=1 ;; esac
+        case "$block_h" in ''|*[!0-9]*) block_h=1 ;; esac
+        case "$bbox_x" in ''|*[!0-9]*) bbox_x=0 ;; esac
+        case "$bbox_y" in ''|*[!0-9]*) bbox_y=0 ;; esac
+        [ "$block_w" -lt 1 ] && block_w=1
+        [ "$block_h" -lt 1 ] && block_h=1
+
+        [ "$block_h" -le "$avail_h" ] && [ "$block_w" -le "$text_maxw" ] && break
+        guard=$(( guard + 1 ))
+        [ "$guard" -ge 8 ] && break
+        [ "$ft" -le 1 ] && break
+
+        nf=$ft
+        if [ "$block_h" -gt "$avail_h" ]; then
+            nf=$(( ft * avail_h / block_h ))
+        fi
+        if [ "$block_w" -gt "$text_maxw" ]; then
+            nf2=$(( ft * text_maxw / block_w ))
             [ "$nf2" -lt "$nf" ] && nf=$nf2
         fi
-        [ "$nf" -lt "$PP_FONT_MIN" ] && nf=$PP_FONT_MIN
-        [ "$nf" -ge "$ft" ] && break
+        [ "$nf" -ge "$ft" ] && nf=$(( ft - 1 ))
+        [ "$nf" -lt 1 ] && nf=1
+        [ "$nf" -eq "$ft" ] && break
         ft=$nf
+        pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h" || true
+        fs="${PP_M_FS:-$fs}"
+        spacer_pt="${PP_M_SPACER_PT:-$spacer_pt}"
     done
 
-    # Render final del bloque combinado (Pango envuelve en text_maxw).
-    local markup
-    markup="<span font=\"Sans Bold $ft\" color=\"$color\">$tgt_markup</span>"
-    markup+="&#10;<span font=\"Sans $spacer_pt\">&#160;</span>"
-    markup+="&#10;<span font=\"Sans $fs\" color=\"$src_color\" font_style=\"italic\">$(pp_xml_escape "$src")</span>"
-    convert -size ${text_maxw}x -background none pango:"$markup" "$PP_DIR/bloque.png" 2>/dev/null
-    # Bounding box real del texto dentro del bloque (WxH+X+Y), sin escribir recorte.
-    local bbox block_w=1 block_h=1 bbox_x=0 bbox_y=0
-    bbox="$(convert "$PP_DIR/bloque.png" -format "%@" info: 2>/dev/null)"
-    read -r block_w block_h bbox_x bbox_y <<< "$(awk -F'[x+]' '{print $1" "$2" "$3" "$4}' <<< "$bbox")"
-    case "$block_w" in ''|*[!0-9]*) block_w=1 ;; esac
-    case "$block_h" in ''|*[!0-9]*) block_h=1 ;; esac
-    case "$bbox_x" in ''|*[!0-9]*) bbox_x=0 ;; esac
-    case "$bbox_y" in ''|*[!0-9]*) bbox_y=0 ;; esac
-    [ "$block_w" -lt 1 ] && block_w=1
-    [ "$block_h" -lt 1 ] && block_h=1
+    # Centrado del grupo completo (imagen + texto). Se acota para que nunca
+    # aparezca fuera del lienzo.
+    local group_w=$block_w group_h=$block_h
+    [ "$img_w" -gt 0 ] && group_w=$(( img_w + gap + block_w ))
+    [ "$group_h" -lt "$img_h" ] && group_h=$img_h
 
-    # Altura total del conjunto (TARGET + SOURCE medidos por separado).
-    local text_h=$(( target_h + source_h ))
-    [ "$text_h" -lt "$block_h" ] && text_h="$block_h"
-
-    # Lienzo a altura completa: el bloque se centra verticalmente en pantalla.
-    local canvas_h=$PP_SCREEN_H
-    PP_CANVAS_H=$canvas_h
-
-    # Si el bloque supera el lienzo (contingencia), se centra con desbordamiento
-    # simetrico: se prefiere ver el contenido aun saliendo por los bordes antes
-    # que recortarlo en silencio.
-    local target_y=$(( (canvas_h - block_h) / 2 ))
-
-    local img_x=0 img_y=0 text_x=0 group_w=0
-    if [ "$box_w" -gt 0 ] && [ "$iw" -gt 0 ]; then
-        read -r img_w img_h <<< "$(pp_scale_dims "$iw" "$ih" "$box_w" "$block_h")"
-        # No ampliar: las dimensiones efectivas nunca superan el original.
-        [ "$img_w" -gt "$iw" ] && img_w=$iw
-        [ "$img_h" -gt "$ih" ] && img_h=$ih
-        [ "$img_w" -lt 1 ] && img_w=1
-        [ "$img_h" -lt 1 ] && img_h=1
-        group_w=$(( img_w + gap + block_w ))
-        img_x=$(( (w - group_w) / 2 ))
-        [ "$img_x" -lt 0 ] && img_x=0
-        text_x=$(( img_x + img_w + gap ))
-        img_y=$(( target_y + (block_h - img_h) / 2 ))
+    local group_x=$(( (w - group_w) / 2 ))
+    local group_y=$(( (h - group_h) / 2 ))
+    [ "$group_x" -lt 0 ] && group_x=0
+    [ "$group_y" -lt 0 ] && group_y=0
+    if [ "$group_w" -le "$w" ]; then
+        [ "$group_x" -gt $(( w - group_w )) ] && group_x=$(( w - group_w ))
     else
-        text_x=$(( (w - block_w) / 2 ))
-        [ "$text_x" -lt 0 ] && text_x=0
+        group_x=0
+    fi
+    if [ "$group_h" -le "$h" ]; then
+        [ "$group_y" -gt $(( h - group_h )) ] && group_y=$(( h - group_h ))
+    else
+        group_y=0
     fi
 
-    # El bloque original se compone con el offset de su bounding box para que
-    # el texto quede donde se ha calculado (el bloque es mas ancho que el texto).
-    local text_bx=$(( text_x - bbox_x ))
-    local text_by=$(( target_y - bbox_y ))
+    local img_x=$group_x img_y=$group_y text_x=$group_x text_y=$group_y
+    if [ "$img_w" -gt 0 ]; then
+        text_x=$(( group_x + img_w + gap ))
+        img_y=$(( group_y + (group_h - img_h) / 2 ))
+        text_y=$(( group_y + (group_h - block_h) / 2 ))
+        [ "$img_y" -lt 0 ] && img_y=0
+        [ "$text_y" -lt 0 ] && text_y=0
+    fi
 
-    if [ "$box_w" -gt 0 ] && [ "$iw" -gt 0 ]; then
+    # El bloque original es mas ancho que su texto: se compensa el bbox para
+    # que el contenido quede exactamente donde se ha calculado.
+    local text_bx=$(( text_x - bbox_x ))
+    local text_by=$(( text_y - bbox_y ))
+
+    if [ "$img_w" -gt 0 ]; then
         convert "$PP_DIR/bg.png" \
             \( "$img" -resize "${img_w}x${img_h}>" \) -geometry +${img_x}+${img_y} -composite \
             "$PP_DIR/bloque.png" -geometry +${text_bx}+${text_by} -composite \
-            -define png:compression-level=1 -define png:exclude-chunk=all "$out"
+            -define png:compression-level=1 -define png:exclude-chunk=all "$out" 2>/dev/null || return 1
     else
         convert "$PP_DIR/bg.png" \
             "$PP_DIR/bloque.png" -geometry +${text_bx}+${text_by} -composite \
-            -define png:compression-level=1 -define png:exclude-chunk=all "$out"
+            -define png:compression-level=1 -define png:exclude-chunk=all "$out" 2>/dev/null || return 1
     fi
+
+    local out_dims out_w out_h
+    out_dims="$(identify -format '%w %h' "$out" 2>/dev/null)"
+    read -r out_w out_h <<< "$out_dims"
+    if [ "$out_w" = "$w" ] && [ "$out_h" = "$h" ]; then
+        PP_FONT_TARGET_EFF="$ft"
+        PP_FONT_SOURCE_EFF="$fs"
+        PP_CANVAS_H="$h"
+        return 0
+    fi
+    return 1
 }
 
 # Placeholder transparente: imprescindible para no dejar celdas IMG vacías.

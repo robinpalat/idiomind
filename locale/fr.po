@@ -617,9 +617,6 @@ msgstr "Mode d'apprentissage"
 msgid "Learning mode, practice in sets of 10 notes"
 msgstr "Mode d’apprentissage, entraînement par groupes de 10 notes"
 
-msgid "Learnt"
-msgstr "Appris"
-
 msgid "Left click: I know the word"
 msgstr "Clic gauche : je connais le mot"
 
@@ -659,7 +656,7 @@ msgstr "mars"
 msgid "Mark"
 msgstr "Marque"
 
-msgid "Mark as learnt"
+msgid "Mark as Learned"
 msgstr "Marquer comme appris"
 
 msgid "Maximum number of notes has been exceeded"
@@ -1295,7 +1292,7 @@ msgstr "Thème"
 msgid "Topic inactive. Do you want to enable it now?"
 msgstr "Thème considéré comme inactif. Voulez-vous le faire maintenant?"
 
-msgid "Topic learnt"
+msgid "Topic learned"
 msgstr "Thème appris"
 
 msgid "Topic name"

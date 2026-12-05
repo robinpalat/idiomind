@@ -49,6 +49,10 @@ The original Idiomind combines:
 
 This architecture allowed Idiomind to remain relatively small while taking advantage of existing Linux tools instead of reimplementing their functionality inside the application.
 
+### Learning tracking and reviews
+
+The canonical reference for the learning-tracking and spaced-review engine is [`LEARNING_REVIEW_ENGINE.md`](LEARNING_REVIEW_ENGINE.md). It documents states, transitions, intervals, persistence, repairs, UI correspondence, practice integration, and the verified test coverage.
+
 ### System tray
 
 The tray/panel icon is provided by YAD itself (`yad --notification`) and driven by a Bash script. No compiled component is needed: the whole application is now implemented in Bash and YAD, with Python for selected supporting functionality.

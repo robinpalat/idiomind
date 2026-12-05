@@ -387,7 +387,7 @@ function notebook_1() {
     --center --align=right \
     --window-icon=$DS/images/logo.png \
     --tab="  $(gettext "Learning") ($cfg1) " \
-    --tab="  $(gettext "Learnt") ($cfg2) " \
+    --tab="  $(gettext "Learned") ($cfg2) " \
     --tab="  $(gettext "Note")  " \
     --tab="  $(gettext "Manage")  " \
     --width=530 --height=560 --borders=0 --tab-borders=0 \
@@ -525,7 +525,7 @@ function notebook_2() {
     --center --align=right --ellipsize=END \
     --window-icon=$DS/images/logo.png \
     --tab="  $(gettext "Learning") (0) " \
-    --tab="  $(gettext "Learnt") ($cfg2) " \
+    --tab="  $(gettext "Learned") ($cfg2) " \
     --tab="  $(gettext "Note")  " \
     --tab="  $(gettext "Manage")  " \
     --width=530 --height=530 --borders=0 --tab-borders=0 \
@@ -635,7 +635,7 @@ function notebook_3() {
     --always-print-result \
     --center --align=right --ellipsize=END \
     --window-icon=$DS/images/logo.png \
-    --tab="  $(gettext "Learnt") ($cfg2) " \
+    --tab="  $(gettext "Learned") ($cfg2) " \
     --tab="  $(gettext "Note")  " \
     --tab="  $(gettext "Manage")  " \
     --width=530 --height=560 --borders=0 --tab-borders=0 \

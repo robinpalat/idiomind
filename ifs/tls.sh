@@ -352,9 +352,9 @@ check_index() {
 				stts=1
 				
 				echo "---- INDEX ERR11"
-				echo ${stts} > "${DC_tlt}/stts"
-				export mkmn=1; export fix=1
             fi
+            echo ${stts} > "${DC_tlt}/stts"
+            export mkmn=1; export fix=1
         fi
         # DB check
         if [ -z "$(file "${tpcdb}" |grep -o 'SQLite')" ]; then
@@ -421,17 +421,26 @@ check_index() {
 			echo "---- INDEX ERR9"
         fi
         
-        if grep -E '3|4|7|8|9|10' <<< "$stts"; then
-             [ ${cnt0} = 0 ] && echo 1 > "${DC_tlt}/stts"
-             mkmn=1
-        fi
+        case "$stts" in
+            3|4|7|8|9|10)
+                if [ "${cnt0}" = 0 ]; then
+                    stts=1
+                    echo 1 > "${DC_tlt}/stts"
+                    export stts
+                fi
+                mkmn=1
+                ;;
+        esac
         export stts
     }
     
     _restore() {
         if grep -o -E 'ja|zh-cn|ru' <<< ${lgt} \
         >/dev/null 2>&1; then c=c; else c=w; fi
-        if echo "$stts" |grep -E '3|4|7|8|9|10' >/dev/null 2>&1; then s=1; fi
+        case "$stts" in
+            2|3|4|7|8|9|10) s=1 ;;
+            *) s=0 ;;
+        esac
         
         data_count=$(grep -c '[^[:space:]]' < "${DC_tlt}/data" 2>/dev/null) || data_count=0
         
@@ -630,17 +639,23 @@ check_index() {
     fi
     # db fixing
     if [ ${db_config} = 1 ]; then
-        sqlite3 "$tpcdb" "delete from config;"
-        sqlite3 "${tpcdb}" "pragma busy_timeout=2000;\
-        insert into config (words,sntcs,marks,learn,\
-        diffi,rplay,audio,ntosd,loop,rword,acheck,repass) \
-        values ('TRUE','TRUE','FALSE','FALSE','FALSE','FALSE',\
-        'FALSE','FALSE','FALSE','FALSE','TRUE','0');"
+        cfg_rows="$(sqlite3 "$tpcdb" "select count(*) from config;" 2>/dev/null)"
+        case "$cfg_rows" in ''|*[!0-9]*) cfg_rows=0 ;; esac
+        if [ "$cfg_rows" -gt 1 ]; then
+            # Conserva la primera configuración válida y elimina duplicados.
+            sqlite3 "$tpcdb" "delete from config where rowid not in (select min(rowid) from config);"
+        elif [ "$cfg_rows" -eq 0 ]; then
+            sqlite3 "${tpcdb}" "pragma busy_timeout=2000;\
+            insert into config (words,sntcs,marks,learn,\
+            diffi,rplay,audio,ntosd,loop,rword,acheck,repass) \
+            values ('FALSE','FALSE','FALSE','FALSE','FALSE','FALSE',\
+            'FALSE','FALSE','FALSE','FALSE','TRUE','0');"
+        fi
     fi
     if [ ${db_reviews} = 1 ]; then
         firstrec="$(sqlite3 "${tpcdb}" "select * FROM reviews;" |sed -n 1p| tr '|' '\n')"
         tpc_db 6 reviews
-        for i in {1..8}; do
+        for i in {1..10}; do
             val="$(sed -n ${i}p <<< "${firstrec}")"
             if [ ${i} = '1' ]; then
                 sqlite3 "${tpcdb}" "insert into reviews ("date$i") values ('"$val"');"
@@ -650,12 +665,13 @@ check_index() {
         done
     fi
     if [ ${db_id} = 1 ]; then
-        source /usr/share/idiomind/default/sets.cfg
         firstrec="$(sqlite3 "${tpcdb}" "select * FROM id;" |sed -n 1p| tr '|' '\n')"
         tpc_db 6 id
+        local -a _idcols=(name slng tlng autr cntt ctgy ilnk orig dtec dteu \
+            dtei nwrd nsnt nimg naud nsze levl stts)
         for i in {1..18}; do
             val="$(sed -n ${i}p <<< "${firstrec}")"
-            col=${tsets[$((i-1))]}
+            col="${_idcols[$((i-1))]}"
             if [ ${col} = 'name' ]; then
                 sqlite3 "${tpcdb}" "insert into id ("$col") values ('"$val"');"
             else

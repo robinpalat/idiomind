@@ -652,9 +652,6 @@ msgstr "Modo aprendizaje"
 msgid "Learning mode, practice in sets of 10 notes"
 msgstr "Modo de aprendizaje, práctica en grupos de 10 notas"
 
-msgid "Learnt"
-msgstr "Aprendidos"
-
 msgid "Left"
 msgstr "Quedan"
 
@@ -697,7 +694,7 @@ msgstr "mar"
 msgid "Mark"
 msgstr "Marcar"
 
-msgid "Mark as learnt"
+msgid "Mark as Learned"
 msgstr "Marcar como aprendido"
 
 msgid "Marked"
@@ -1402,7 +1399,7 @@ msgstr "Tema"
 msgid "Topic inactive. Do you want to enable it now?"
 msgstr "Tema inactivo. ¿Quiere activarlo ahora?"
 
-msgid "Topic learnt"
+msgid "Topic learned"
 msgstr "Tema aprendido"
 
 msgid "Topic name"

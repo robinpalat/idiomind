@@ -85,22 +85,10 @@ if [ -d "${DM_tlt}" ]; then
             if [ $stts = 3 ] || [ $stts = 4 ] || [ $stts = 7 ] || [ $stts = 8 ] || [ $stts = 9 ] || [ $stts = 10 ]; then
             
                 calculate_review "${topic}"
-                if [[ $((stts%2)) = 0 ]]; then
-                    if [ ${RM} -ge 180 -a ${stts} = 8 ]; then
-                        stts=10;  touch "${DM_tlt}"
-                        echo ${stts} > "${DC_tlt}/stts"
-                    elif [ ${RM} -ge 100 -a ${stts} -lt 8 ]; then
-                        stts=8; touch "${DM_tlt}"
-                        echo ${stts} > "${DC_tlt}/stts"
-                    fi
-                else
-                    if [ ${RM} -ge 180 -a ${stts} = 7 ]; then
-                       stts=9; touch "${DM_tlt}"
-                       echo ${stts} > "${DC_tlt}/stts"
-                    elif [ ${RM} -ge 100 -a ${stts} -lt 7 ]; then
-                       stts=7; touch "${DM_tlt}"
-                       echo ${stts} > "${DC_tlt}/stts"
-                    fi
+                read -r _new_stts _review_task <<< "$(review_promotion_for_state "$stts" "${days_to_review_porcent:-0}")"
+                if [ -n "$_new_stts" ] && [ "$_new_stts" != "$stts" ]; then
+                    stts="$_new_stts"; touch "${DM_tlt}"
+                    echo ${stts} > "${DC_tlt}/stts"
                 fi
             fi
             

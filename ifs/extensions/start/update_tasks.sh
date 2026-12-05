@@ -1,14 +1,16 @@
 #!/bin/bash
 # -*- ENCODING: UTF-8 -*-
 
-# 0 Play and Practice (tpc)| tpc.sh
+# 0 Play / To Practice (current topic) | tpc.sh
 # 1 To review (new) | main.sh
 # 2 Need review (new) | main.sh
 # 3 To review | main.sh
 # 4 Need review | main.sh
 # 5 To practice | update_lists.sh
 # 6 Back to practice | update_lists.sh
+# 7 Finalize Review | main.sh
 # 8 Resume Practice | strt.sh
+# 9 Reserved (no producer/consumer)
 
 source /usr/share/idiomind/default/c.conf
 source "$DS/ifs/cmns.sh"
@@ -32,10 +34,12 @@ l4="[!] $(gettext "To Review:") "
 l5="$(gettext "To Practice:") "
 l6="$(gettext "Back to Practice:") "
 l7="$(gettext "Finalize Review:") "
-l4="[!] $(gettext "To Review:") "
 l8="$(gettext "Resume Practice:") "
 
-list_mast="$(sqlite3 ${shrdb} "select list from T10" | sed ':a;N;$!ba;s/\n/ /g')"
+declare -A mast_set=()
+while IFS= read -r _mast; do
+    [ -n "${_mast}" ] && mast_set["${_mast}"]=1
+done < <(cdb "${shrdb}" 5 T10)
 f="$DT/tasks.tmp"
 raw="$f.groups"
 cleanups "$f" "$f.cut" "$raw" "$DT/tasks"
@@ -61,7 +65,7 @@ fi
 
 #current topic
 if [ -n "${tpc}" ]; then
-	if [[ ! "$list_mast" =~ "${tpc##+([[:space:]])}" ]]; then
+	if [ -z "${mast_set[${tpc}]:-}" ]; then
 		export -f tpc_db
 		if [ "$(tpc_db 5 learning | wc -l)" -gt 0 ];then
 			task_add play "$(gettext "Play"): $tpc"
@@ -77,15 +81,15 @@ done < <(cdb "${shrdb}" 5 T1 |tac)
 
 ## practice
 while read -r tpc_in_list; do
-    if [ -n "${tpc_in_list}" ] && [ "${tpc_in_list}" != "${tpc}" ] && [[ ! "$list_mast" =~ "${tpc_in_list##+([[:space:]])}" ]]; then
+    if [ -n "${tpc_in_list}" ] && [ "${tpc_in_list}" != "${tpc}" ] && [ -z "${mast_set[${tpc_in_list}]:-}" ]; then
     task_add resume_practice "$l8$tpc_in_list"; fi
 done < <(cdb "${shrdb}" 5 T8 |tac)
 while read -r tpc_in_list; do
-    if [ -n "${tpc_in_list}" ] && [ "${tpc_in_list}" != "${tpc}" ] && [[ ! "$list_mast" =~ "${tpc_in_list##+([[:space:]])}" ]]; then
+    if [ -n "${tpc_in_list}" ] && [ "${tpc_in_list}" != "${tpc}" ] && [ -z "${mast_set[${tpc_in_list}]:-}" ]; then
     task_add back_to_practice "$l6$tpc_in_list"; fi
 done < <(cdb "${shrdb}" 5 T6 |tac)
 while read -r tpc_in_list; do
-    if [ -n "${tpc_in_list}" ] && [ "${tpc_in_list}" != "${tpc}" ] && [[ ! "$list_mast" =~ "${tpc_in_list##+([[:space:]])}" ]]; then
+    if [ -n "${tpc_in_list}" ] && [ "${tpc_in_list}" != "${tpc}" ] && [ -z "${mast_set[${tpc_in_list}]:-}" ]; then
     task_add to_practice "$l5$tpc_in_list"; fi
 done < <(cdb "${shrdb}" 5 T5 |tac)
 

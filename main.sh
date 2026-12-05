@@ -137,51 +137,24 @@ function new_session() {
             if [ $stts = 3 ] || [ $stts = 4 ] || [ $stts = 7 ] || [ $stts = 8 ] || [ $stts = 9 ] || [ $stts = 10 ]; then
 
                 calculate_review "${line}"
-                
-                if [[ $((stts%2)) = 0 ]]; then
-                    if [ ${days_to_review_porcent} -ge 150 ] && [ ${stts} = 8 ]; then
-                        echo 10 > "${dir}/stts"; touch "${dim}"
-                        cdb ${shrdb} 2 T2 list "${line}"
-                        
-                    elif [ ${days_to_review_porcent} -ge 100 ] && [ ${stts} -lt 8 ]; then
-                        echo 8 > "${dir}/stts"; touch "${dim}"
-                        cdb ${shrdb} 2 T1 list "${line}"
-                        
-                    elif [ ${stts} = 8 ]; then
-                        cdb ${shrdb} 2 T3 list "${line}"
-                        
-                    elif [ ${stts} = 10 ]; then
-                        cdb ${shrdb} 2 T4 list "${line}"
+                read -r new_stts review_task <<< "$(review_promotion_for_state "$stts" "${days_to_review_porcent:-0}")"
+                if [ -n "$review_task" ]; then
+                    if [ -n "$new_stts" ] && [ "$new_stts" != "$stts" ]; then
+                        echo "$new_stts" > "${dir}/stts"; touch "${dim}"
                     fi
-                    
-                elif [[ $((stts%2)) = 1 ]]; then
-                    if [ ${days_to_review_porcent} -ge 150 ] && [ ${stts} = 7 ]; then
-                        echo 9 > "${dir}/stts"; touch "${dim}"
-                        cdb ${shrdb} 2 T2 list "${line}"
-                        
-                    elif [ ${days_to_review_porcent} -ge 100 ] && [ ${stts} -lt 7 ]; then
-                        echo 7 > "${dir}/stts"; touch "${dim}"
-                        cdb ${shrdb} 2 T1 list "${line}"
-                        
-                    elif [ ${stts} = 7 ]; then
-                        cdb ${shrdb} 2 T3 list "${line}"
-                        
-                    elif [ ${stts} = 9 ]; then
-                        cdb ${shrdb} 2 T4 list "${line}"
-                    fi
+                    cdb ${shrdb} 2 "$review_task" list "${line}"
                 fi
-                
+
             elif [ ${stts} = 2 ]; then
 
-				if [[ -z "$(sqlite3 ${shrdb} "select list from T10 where list is '${line}';")" ]]; then
-					cdb ${shrdb} 2 T10 list "${line}"
-				fi
+                if [ -z "$(cdb ${shrdb} 8 T10 list "${line}")" ]; then
+                    cdb ${shrdb} 2 T10 list "${line}"
+                fi
 
             elif [[ $((stts+stts%2)) = 6 ]]; then
             
                 datedir=$(stat -c %y "$dir" |cut -d ' ' -f1)
-                cdate=$(date -d "${datedir} 12:00:00" +"%Y%m%d")
-                if [ $((tdate-cdate)) -gt 20 ]; then
+                if review_finalize_due "$datedir" "$tdate"; then
                     cdb ${shrdb} 2 T7 list "${line}"
                 fi
             fi
@@ -287,12 +260,12 @@ function topic() {
 
 	if [ ${stts} -eq 1 ]; then
 		labels_status=("$(gettext "Learning")" "$(gettext "Reviewing for the first time")" "$(gettext "Reviewing for the second time")" "$(gettext "Reviewing for the third time")" "$(gettext "Reviewing for the fourth time")" "$(gettext "Reviewing for the fifth time")" "$(gettext "Reviewing for the sixth time")" "$(gettext "Reviewing for the seventh time")" "$(gettext "Final review")" "$(gettext "Final review")")
-		[ ${count_date_reviews} -gt 0 ] && btn_review="$(gettext "Finalize Review")" || btn_review="$(gettext "Mark as Learnt")"
+		[ ${count_date_reviews} -gt 0 ] && btn_review="$(gettext "Finalize Review")" || btn_review="$(gettext "Mark as Learned")"
 
 	elif [ ${stts} -eq 3 ] || [ ${stts} -eq 4 ]; then
 
-		labels_status=( " " "$(gettext "Waiting for the first review")" "$(gettext "Waiting for the second review")" "$(gettext "Waiting for the third review")" "$(gettext "Waiting for the fourth review")" "$(gettext "Waiting for the fifth review")" "$(gettext "Waiting for the sixth review")" "$(gettext "Waiting for the seventh review")" "$(gettext "Waiting for the eighth review")" "$(gettext "Waiting for the ninth review")" "$(gettext "Second reminder to review")")
-		[ ${count_date_reviews} -gt 0 ] && btn_review="$(gettext "Back to Review")" || btn_review="$(gettext "Review")"
+		labels_status=( "$(gettext "Not reviewed yet")" "$(gettext "Waiting for the first review")" "$(gettext "Waiting for the second review")" "$(gettext "Waiting for the third review")" "$(gettext "Waiting for the fourth review")" "$(gettext "Waiting for the fifth review")" "$(gettext "Waiting for the sixth review")" "$(gettext "Waiting for the seventh review")" "$(gettext "Waiting for the eighth review")" "$(gettext "Waiting for the ninth review")" "$(gettext "Second reminder to review")")
+		[ ${count_date_reviews} -gt 0 ] && btn_review="$(gettext "Review Again")" || btn_review="$(gettext "Review")"
 
 	elif [ ${stts} = 5 ] || [ ${stts} = 6 ]; then
 
@@ -301,14 +274,16 @@ function topic() {
 
 	elif [ ${stts} -gt 6 ] && [ ${stts} -lt 11 ]; then
 
-		labels_status=( " " "$(gettext "Ready for the first review")" "$(gettext "Ready for the second review")" "$(gettext "Ready for the third review")" "$(gettext "Ready for the fourth review")" "$(gettext "Ready for the fifth review")" "$(gettext "Ready for the sixth review")" "$(gettext "Ready for the seventh review")" "$(gettext "Ready for the eighth review")" "$(gettext "Ready for the final review")" "$(gettext "Second reminder to review")")
-		btn_review="$(gettext "Back to Review")"
+		labels_status=( "$(gettext "Not reviewed yet")" "$(gettext "Ready for the first review")" "$(gettext "Ready for the second review")" "$(gettext "Ready for the third review")" "$(gettext "Ready for the fourth review")" "$(gettext "Ready for the fifth review")" "$(gettext "Ready for the sixth review")" "$(gettext "Ready for the seventh review")" "$(gettext "Ready for the eighth review")" "$(gettext "Ready for the final review")" "$(gettext "Second reminder to review")")
+		btn_review="$(gettext "Review Again")"
 	fi
 
 		case "$(topic_level_from_values "${stts}" "${count_date_reviews}")" in
 			familiar) label_level="$(gettext "Familiar Topic")" ;;
 			mastered) label_level="$(gettext "Mastered Topic")" ;;
-			*) label_level="$(gettext "Fresh Topic")" ;;
+			fresh) label_level="$(gettext "Fresh Topic")" ;;
+			inactive) label_level="$(gettext "Inactive Topic")" ;;
+			*) label_level="" ;;
 		esac
 		export label_level
 		label_review="${labels_status[${count_date_reviews}]}"
@@ -336,57 +311,57 @@ if [ ${count_date_reviews} -eq 0 ]; then
 
 elif [ ${count_date_reviews} = 1 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  <u><b>4</b></u> · 7 · 7 · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  <u><b>4</b></u> · 7 · 7 · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days")"
 
 elif [ ${count_date_reviews} = 2 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · <u><b>7</b></u> · 7 · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · <u><b>7</b></u> · 7 · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days")"
 
 elif [ ${count_date_reviews} = 3 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · 7 · <u><b>7</b></u> · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · 7 · <u><b>7</b></u> · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days")"
 
 elif [ ${count_date_reviews} = 4 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · 7 · 7 · <u><b>10</b></u>  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · 15 · 20 · 30  $(gettext "days") \n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · 7 · 7 · <u><b>10</b></u>  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · 15 · 20 · 30  $(gettext "days") \n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days")"
 
 elif [ ${count_date_reviews} = 5 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  <u><b>15</b></u> · 15 · 20 · 30  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days") "
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  <u><b>15</b></u> · 15 · 20 · 30  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days") "
 
 elif [ ${count_date_reviews} = 6 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · <u><b>15</b></u> · 20 · 30  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · <u><b>15</b></u> · 20 · 30  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days")"
 
 elif [ ${count_date_reviews} = 7 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · 15 · <u><b>20</b></u> · 30  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · 15 · <u><b>20</b></u> · 30  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days")"
 
 elif [ ${count_date_reviews} = 8 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · 15 · 20 · <u><b>30</b></u>  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  60  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · 15 · 20 · <u><b>30</b></u>  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  60  $(gettext "days")"
 
 elif [ ${count_date_reviews} -ge 9 ]; then
 	label_serie="
-\n<small><span color='#84DCE7E7'>Fresh</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
-<small><span color='#A36A53'>Familiar</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
-<small><span color='#844DB1'>Mastered</span></small>:  <u><b>60</b></u>  $(gettext "days")"
+\n<small><span color='#84DCE7E7'>$(gettext "Fresh")</span></small>:  4 · 7 · 7 · 10  $(gettext "days")\n
+<small><span color='#A36A53'>$(gettext "Familiar")</span></small>:  15 · 15 · 20 · 30  $(gettext "days")\n		
+<small><span color='#844DB1'>$(gettext "Mastered")</span></small>:  <u><b>60</b></u>  $(gettext "days")"
 
 fi
 
@@ -668,8 +643,8 @@ export lbl1 label_serie
                 [[ ${days_to_review_porcent} -ge 100 ]] && info5="$(gettext "(completado)")"
 				
 				info6=$(printf "$(ngettext \
-    "Next review: %d day left / %d days" \
-    "Next review: %d days left / %d days" \
+    "Next review: %d day left (%d-day interval)" \
+    "Next review: %d days left (%d-day interval)" \
     "$days_remaining")" "$days_remaining" "$days_to_review")
                 pres="<big><b>$(gettext "Topic status")</b></big>  <sup>$(gettext "* New notes added").</sup>\n  <small>$label_review</small>\n\n\n<b>$(gettext "Spaced repetition schedule")</b>\n<sub>$(gettext "Intervals between reviews")</sub>$label_serie"
                 echo "N2 / ${cfg0} / ${cfg1} / ${cfg2}"
@@ -725,8 +700,8 @@ export lbl1 label_serie
             
             [ ${days_to_review_porcent} -ge 100 ] && info5="$(gettext "(completado)")"
             info6=$(printf "$(ngettext \
-    "Next review: %d day left / %d days" \
-    "Next review: %d days left / %d days" \
+    "Next review: %d day left (%d-day interval)" \
+    "Next review: %d days left (%d-day interval)" \
     "$days_remaining")" "$days_remaining" "$days_to_review")
 			pres="<big><b>$(gettext "Topic status")</b></big>\n<small>$label_review</small>\n\n\n<b>$(gettext "Spaced repetition schedule")</b>\n<sub>$(gettext "Intervals between reviews")</sub>$label_serie"
             
@@ -780,8 +755,8 @@ export lbl1 label_serie
         
             calculate_review "${tpc}"
             info6=$(printf "$(ngettext \
-    "Next review: %d day left / %d days" \
-    "Next review: %d days left / %d days" \
+    "Next review: %d day left (%d-day interval)" \
+    "Next review: %d days left (%d-day interval)" \
     "$days_remaining")" "$days_remaining" "$days_to_review")
             pres="<big><b>$(gettext "Topic status")</b></big>\n<small>$label_review</small>\n\n\n<b>$(gettext "Spaced repetition schedule")</b>\n<sub>$(gettext "Intervals between reviews")</sub>$label_serie"
             echo "N2/ ${cfg0} / ${cfg1} / ${cfg2}"

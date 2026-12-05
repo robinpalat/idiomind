@@ -932,9 +932,13 @@ restart_topic() {
 			fi
 		done < "${DC_tlt}/data"
 		tpc_db 3 config repass 0
+		for n in {1..10}; do
+			sqlite3 "${shrdb}" "delete from T${n} where list=\"${tpc}\";"
+		done
 		"$DS/mngr.sh" mkmn 1
 		cleanups "$DT/edit_list_more" "${DC_tlt}/practice"
 		"$DS/ifs/tls.sh" colorize 0
+		"$DS/ifs/extensions/start/update_tasks.sh" >/dev/null 2>&1 || :
 		idiomind topic
 	fi
 
@@ -1050,8 +1054,12 @@ mark_to_learn_topic() {
 	
     calculate_review "${tpc}"
 
+    local _rebuild_mode="force-learning"
     if [[ $count_date_reviews -ge 9 ]]; then
-	    echo 2 > "${DC_tlt}/stts"
+        # Un topic que ya alcanzó el criterio de dominio no se reabre.
+        # Se consolida en stts=2 y todas las notas quedan en learnt.
+        echo 2 > "${DC_tlt}/stts"
+        _rebuild_mode="force-learned"
     elif [ $((stts%2)) = 0 ]; then
         echo 6 > "${DC_tlt}/stts"
     else
@@ -1075,7 +1083,7 @@ mark_to_learn_topic() {
         update Practice_evidence set active=0;" >/dev/null 2>&1 || :
     fi
 
-    if ! rebuild_learning_lists "$DC_tlt/data" "$tpcdb" "TRUE" "force-learning"; then
+    if ! rebuild_learning_lists "$DC_tlt/data" "$tpcdb" "TRUE" "$_rebuild_mode"; then
         printf 'rebuild_learning_lists: %s: %s\n' "${REBUILD_LEARNING_RESULT:-error}" "${REBUILD_LEARNING_MESSAGE:-}" >&2
     fi
 
