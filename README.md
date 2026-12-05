@@ -49,6 +49,10 @@ The original Idiomind combines:
 
 This architecture allowed Idiomind to remain relatively small while taking advantage of existing Linux tools instead of reimplementing their functionality inside the application.
 
+### Architecture
+
+The architectural map for the Bash/YAD implementation is [`ARCHITECTURE.md`](ARCHITECTURE.md). It documents directory responsibilities, execution context, extension points, persistence, tests, and development/release conventions.
+
 ### Learning tracking and reviews
 
 The canonical reference for the learning-tracking and spaced-review engine is [`LEARNING_REVIEW_ENGINE.md`](LEARNING_REVIEW_ENGINE.md). It documents states, transitions, intervals, persistence, repairs, UI correspondence, practice integration, and the verified test coverage.
