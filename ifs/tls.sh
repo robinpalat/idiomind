@@ -1,6 +1,16 @@
 #!/bin/bash
 # -*- ENCODING: UTF-8 -*-
 
+# La comprobación de actualizaciones es un módulo aparte. Se carga aquí para
+# conservar las funciones públicas que usa el dispatcher de este archivo.
+# shellcheck source=/dev/null
+source "${DS:-/usr/share/idiomind}/ifs/updates.sh"
+
+# Backup/restore es un módulo aparte. Se carga aquí para conservar los
+# nombres y argumentos que usa el dispatcher.
+# shellcheck source=/dev/null
+source "${DS:-/usr/share/idiomind}/ifs/backup.sh"
+
 
 function json_get_string() {
     local file="$1"
@@ -704,60 +714,6 @@ add_audio() {
     fi
 } >/dev/null 2>&1
 
-_backup() {
-    source /usr/share/idiomind/default/c.conf
-    source "$DS/ifs/cmns.sh"
-    dt=$(date +%F)
-    check_dir "$HOME/.idiomind/backup"
-    file="$HOME/.idiomind/backup/${2}.bk"
-    
-    if ! grep "${2}.bk" < <(cd ~ && cd "$HOME/.idiomind/backup"/; \
-    find . -maxdepth 1 -name '*.bk' -mtime -2); then
-        if [ -s "$DM_tl/${2}/.conf/data" ]; then
-            if [ -e "${file}" ]; then
-                dt2=$(grep '\----- newest' "${file}" |cut -d' ' -f3)
-                old="$(sed -n '/----- newest/,/----- oldest/p' "${file}" \
-                |grep -Pv '\----- newest' |grep -Pv '\----- oldest')"
-            fi
-            new="$(< "$DM_tl/${2}/.conf/data")"
-            echo "----- newest $dt" > "${file}"
-            echo "${new}" >> "${file}"
-            echo "----- oldest $dt2" >> "${file}"
-            echo "${old}" >> "${file}"
-            echo "----- end" >> "${file}"
-        fi
-    fi 
-} >/dev/null 2>&1
-
-_restore_backup() {
-    local tpc; tpc="$2"
-    [ -z "$DM" ] && source /usr/share/idiomind/default/c.conf
-    source "$DS/ifs/cmns.sh"
-    file="$HOME/.idiomind/backup/${tpc}.bk"
-    yad_kill "yad --editable --list"  "yad --notebook"
-	"$DS/stop.sh" 5
-    touch "$DT/act_restfile"; check_dir "${DM_tl}/${tpc}/.conf"
-    if [[ ${3} = 1 ]]; then
-        sed -n '/----- newest/,/----- oldest/p' "${file}" \
-        |grep -Pv '\----- newest' |grep -Pv '\----- oldest' |head -n200 > \
-        "${DM_tl}/${tpc}/.conf/data"
-    elif [[ ${3} = 2 ]]; then
-        sed -n '/----- oldest/,/----- end/p' "${file}" \
-        |grep -Pv '\----- oldest' |grep -Pv '\----- end' |head -n200 > \
-        "${DM_tl}/${tpc}/.conf/data"
-    fi
-    tpc_db 6 'learning'
-    $DS/ifs/tls.sh check_index "${tpc}" 1
-    
-    stts="$(< "$DM_tl/${tpc}/.conf/stts")"
-    if ! [[ ${stts} =~ $num ]]; then
-        echo 13 > "$DM_tl/${tpc}/.conf/stts"; stts=13
-    fi
-    "$DS/ifs/tpc.sh" "${tpc}" ${stts} 0 &
-    idiomind topic & exit
-    
-} >/dev/null 2>&1
-
 fback() {
     xdg-open "https://idiomind.sourceforge.io/contact.html"
 } >/dev/null 2>&1
@@ -783,63 +739,6 @@ _help() {
     xdg-open 'https://idiomind.sourceforge.io/help.html'
     
 } >/dev/null 2>&1
-
-check_updates() {
-    source "$DS/ifs/cmns.sh"; internet
-    source "$DS/default/sets.cfg"
-    link='https://idiomind.sourceforge.io/doc/checkversion'
-    nver=$(curl -s "$link" | tr -d '[:space:]')
-    pkg='https://sourceforge.net/projects/idiomind/files/latest/download'
-    d2=$(date +%Y%m%d); cdb ${cfgdb} 3 updt date ${d2}
-    if [ ${#nver} -lt 9 ] && [ ${#_version} -lt 9 ] \
-    && [ ${#nver} -ge 3 ] && [ ${#_version} -ge 3 ] \
-    && [[ ${nver} != ${_version} ]] \
-    && printf '%s\n' "$_version" "$nver" | sort -V -C; then
-        msg_2 " <b>$(gettext "A new version of Idiomind available\!")</b>\t\n" \
-        dialog-information "$(gettext "Download")" "$(gettext "Cancel")" "$(gettext "Information")"
-        ret=$?
-        if [ $ret -eq 0 ]; then xdg-open "$pkg"; fi
-    else
-        msg " $(gettext "No updates available.")\n" \
-        dialog-information "$(gettext "Information")"
-    fi
-} >/dev/null 2>&1
-
-a_check_updates() {
-    echo -e "\n--- Checking for updates..."
-    source "$DS/ifs/cmns.sh"
-    source "$DS/default/sets.cfg"
-    link='https://idiomind.sourceforge.io/doc/checkversion'
-    nver=$(curl -s "$link" | tr -d '[:space:]')
-    pkg='https://sourceforge.net/projects/idiomind/files/latest/download'
-    d1=$(cdb ${cfgdb} 1 updt date)
-    d2=$(date +%Y%m%d)
-    ig=$(cdb ${cfgdb} 1 updt ignr)
-    if [[ $((d2-d1)) -gt 30 ]]; then
-        cdb ${cfgdb} 3 updt ignr FALSE & return
-    fi
-    if [[ $ig = TRUE ]]; then return; fi
-    if [[ ${d1} != ${d2} ]]; then
-        sleep 5; curl -v www.google.com 2>&1 | \
-        grep -m1 "HTTP/1.1" >/dev/null 2>&1 || exit 1
-        cdb ${cfgdb} 3 updt date ${d2}
-        if [ ${#nver} -lt 9 ] && [ ${#_version} -lt 9 ] \
-        && [ ${#nver} -ge 3 ] && [ ${#_version} -ge 3 ] \
-        && [[ ${nver} != ${_version} ]] \
-        && printf '%s\n' "$_version" "$nver" | sort -V -C; then
-			sleep 50
-            msg_2 " <b>$(gettext "A new version of Idiomind available\!")\t\n</b> $(gettext "Do you want to download it now?")\n" \
-            dialog-information "$(gettext "Download")" "$(gettext "Cancel")" "$(gettext "New Version")" "$(gettext "Ignore")"
-            ret=$?
-            if [ $ret -eq 0 ]; then
-                xdg-open "$pkg"
-            elif [ $ret -eq 2 ]; then
-                cdb ${cfgdb} 3 updt ignr TRUE
-            fi
-        fi
-    fi
-    return 0
-} 
 
 promp_topic_info() {
     [ -z "$DM" ] && source /usr/share/idiomind/default/c.conf

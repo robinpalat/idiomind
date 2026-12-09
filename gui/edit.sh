@@ -158,8 +158,30 @@ gui_edit_backups() {
                 elif grep ${dt2} <<< "${more}"; then
                     export line=2
                 fi
+                local restore_rc restore_detail
                 "$DS/ifs/tls.sh" restore "${tpc}" ${line}
+                restore_rc=$?
                 cleanups "$DT/edit_list_more"
+                if [ "$restore_rc" -ne 0 ]; then
+                    case "$restore_rc" in
+                        1|2)
+                            restore_detail="$(gettext "The original data was preserved.")"
+                            ;;
+                        3)
+                            restore_detail="$(gettext "The original data could not be restored automatically.")"
+                            ;;
+                        *)
+                            restore_detail=""
+                            ;;
+                    esac
+                    if [ -n "$restore_detail" ]; then
+                        msg "$(gettext "The backup could not be restored.")\n\n${restore_detail}\n" \
+                            dialog-error "$(gettext "Error")"
+                    else
+                        msg "$(gettext "The backup could not be restored.")\n" \
+                            dialog-error "$(gettext "Error")"
+                    fi
+                fi
             fi
         elif [ -f "$DS/ifs/extensions/topic/${more}.sh" ]; then 
             "$DS/ifs/extensions/topic/${more}.sh" "${more}" # ADDON: $DS/ifs/extensions/topic/ADDON.sh ADDON
