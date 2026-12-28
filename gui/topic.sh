@@ -489,9 +489,11 @@ function notebook_1() {
     fi
     if [ "$nbret" -eq 252 ]; then
         LIST_APPLY_BLOCKED=1
-        [ "${cfg1:-0}" -gt 0 ] && list_notify \
-            "$(gettext "Window closed without saving the checkbox changes. Use the Close button to save them.")" \
-            2>/dev/null || :
+        if [ -f "${cnf1:-}" ] && grep -q '|TRUE|' "$cnf1" 2>/dev/null; then
+            list_notify \
+                "$(gettext "Window closed without saving the checkbox changes. Use the Close button to save them.")" \
+                2>/dev/null || :
+        fi
     elif { [ "$nbret" -eq 2 ] || [ "$nbret" -eq 3 ]; } && [ "$sync_ok" -ne 1 ]; then
         LIST_APPLY_BLOCKED=1
         list_notify \
@@ -785,7 +787,6 @@ function panelini() {
     --fixed --width=20 --height=20 \
     --button=""!'list-add'!"$(gettext "Add Note, which can be a word or a sentence")":"$DS/add.sh 'new_items'" \
     --button=""!'go-home'!"$(gettext "My Active Topic")":"idiomind 'topic'" \
-    --button=""!'gtk-index'!"$(gettext "My topics")":"$DS/chng.sh"  \
-    --button=""!'list-add'!"$(gettext "Add Note, which can be a word or a sentence")":"$DS/add.sh 'new_items'"
+    --button=""!'gtk-index'!"$(gettext "My topics")":"$DS/chng.sh"
 }
 

@@ -30,7 +30,6 @@ play_word() {
     if ps -A | pgrep -f 'play'; then killall 'play'; fi
 	if ps -A | pgrep -f 'espeak'; then killall 'espeak'; fi
 		
-    
     # Portable .idmnd preview: use audio directly from the extracted package.
 	# Only this preview-specific path is added; normal playback below is unchanged.
 	if [ -n "$IDMND_PREVIEW_MEDIA" ]; then

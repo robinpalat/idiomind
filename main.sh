@@ -204,6 +204,7 @@ function topic() {
 
     if ! [[ ${stts} =~ $numer ]]; then return 1; fi
 
+
     readd(){
         [ -z "${tpc}" ] && return 1
         source "$DS/gui/topic.sh"

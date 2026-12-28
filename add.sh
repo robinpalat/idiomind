@@ -23,7 +23,6 @@ export ttrgt trans lgt lgs
 info3="$(gettext "This note was not added")"
 
 new_topic() {
-	
 
     [ -z "$2" ] && mode=1 || mode=$2
     [ -z "$3" ] && activ=1 || activ=$3

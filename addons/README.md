@@ -6,7 +6,7 @@ Idiomind uses a modular add-on architecture based on **filesystem
 conventions, automatic discovery, and distributed extension points**.
 
 -   Add-ons live under `addons/`.
--   Each add-on has a mandatory `conf.sh`.
+-   Each add-on has a mandatory `cnfg.sh`.
 -   Idiomind discovers add-ons by iterating `addons/`.
 -   Integration occurs through extension points under `ifs/extensions/`.
 -   An add-on can participate in one or more extension points.
@@ -18,10 +18,10 @@ conventions, automatic discovery, and distributed extension points**.
 /usr/share/idiomind/
 ├── addons/
 │   ├── AddonA/
-│   │   ├── conf.sh
+│   │   ├── cnfg.sh
 │   │   └── ...
 │   └── AddonB/
-│       ├── conf.sh
+│       ├── cnfg.sh
 │       └── ...
 ├── ifs/
 │   ├── cmns.sh
@@ -50,15 +50,15 @@ Example:
 
 ``` text
 addons/Feeds/
-├── conf.sh
+├── cnfg.sh
 ├── feeds.sh
 ├── ch.xml
 └── tmpl.xml
 ```
 
-### `conf.sh`
+### `cnfg.sh`
 
-`conf.sh` is mandatory. It provides the information and configuration
+`cnfg.sh` is mandatory. It provides the information and configuration
 needed for Idiomind to recognize and expose the add-on.
 
 ### Add-on-local resources
@@ -110,7 +110,7 @@ addons/
    ├── Addon A/
    ├── Addon B/
    └── Addon C/
-          └── conf.sh
+          └── cnfg.sh
 ```
 
 ### Extension discovery
@@ -193,7 +193,7 @@ The Feeds add-on can keep its resources together:
 
 ``` text
 addons/Feeds/
-├── conf.sh
+├── cnfg.sh
 ├── feeds.sh
 ├── ch.xml
 └── tmpl.xml
@@ -322,7 +322,7 @@ Before creating an add-on:
 -   Find its corresponding directory under `ifs/extensions/`.
 -   Inspect an existing add-on using that extension point.
 -   Create the add-on directory under `addons/`.
--   Add the mandatory `conf.sh`.
+-   Add the mandatory `cnfg.sh`.
 -   Keep add-on-specific static resources inside the add-on directory.
 -   Reuse existing Idiomind functions.
 -   Store mutable user configuration outside the installed static tree.
@@ -345,7 +345,7 @@ Before creating an add-on:
        ▼      ▼      ▼             ▼         ▼         ▼
      Feeds   TTS   Other          add      start     export
        │
-       ├── conf.sh
+       ├── cnfg.sh
        ├── scripts
        └── private resources
 ```

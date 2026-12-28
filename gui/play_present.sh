@@ -145,32 +145,21 @@ pp_compute_font_sizes() {
     [ "$PP_FONT_SOURCE_EFF" -lt 1 ] && PP_FONT_SOURCE_EFF=1
 }
 
-# Techo tipografico suave. Por encima de la altura de referencia conserva el
-# tamano historico; por debajo permite crecer de forma continua hasta el
-# limite absoluto, sin umbrales de resolucion.
+# Techo tipografico proporcional al tamano calculado por pp_compute_font_sizes().
+# No se amplifica en pantallas mas bajas que la referencia: el techo coincide
+# con el tamano ya escalado, acotado a los limites configurados.
 pp_font_ceiling() {
-    local ref="${PP_FONT_REF_H:-1080}"
     local base="${PP_FONT_TARGET_EFF:-58}"
     local cap="${PP_FONT_TARGET_CAP:-116}"
-    local h="${PP_SCREEN_H:-1080}"
-    local growth="${PP_FONT_GROWTH:-200}"
     local fmin="${PP_FONT_MIN:-16}"
 
-    case "$ref" in ''|*[!0-9]*|0) ref=1080 ;; esac
     case "$base" in ''|*[!0-9]*) base=58 ;; esac
     case "$cap" in ''|*[!0-9]*) cap=116 ;; esac
-    case "$h" in ''|*[!0-9]*|0) h=1080 ;; esac
-    case "$growth" in ''|*[!0-9]*) growth=200 ;; esac
     case "$fmin" in ''|*[!0-9]*) fmin=16 ;; esac
-    [ "$cap" -lt "$base" ] && cap="$base"
-    [ "$h" -ge "$ref" ] && { printf '%s' "$base"; return 0; }
-
-    local span=$(( (ref - h) * 1000 / ref ))
-    local extra=$(( (cap - base) * span * growth / 100000 ))
-    local ceil=$(( base + extra ))
-    [ "$ceil" -gt "$cap" ] && ceil="$cap"
-    [ "$ceil" -lt "$fmin" ] && ceil="$fmin"
-    printf '%s' "$ceil"
+    [ "$cap" -lt "$fmin" ] && cap="$fmin"
+    [ "$base" -lt "$fmin" ] && base="$fmin"
+    [ "$base" -gt "$cap" ] && base="$cap"
+    printf '%s' "$base"
 }
 
 pp_screen_size() {
@@ -246,7 +235,7 @@ pp_fit_candidate() {  # $1 ft $2 maxw $3 tgt_markup $4 src $5 token_tgt $6 token
     [ "$spacer_pt" -gt 8 ] && spacer_pt=8
 
     read -r _x target_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$tgt_markup</span>" "$maxw")"
-    read -r _x natural_t <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$lt")</span>")"
+    read -r natural_t _x <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$lt")</span>")"
     case "$target_h" in ''|*[!0-9]*) target_h=0 ;; esac
     case "$natural_t" in ''|*[!0-9]*) natural_t=0 ;; esac
     [ "$target_h" -lt 0 ] && target_h=0
@@ -254,7 +243,7 @@ pp_fit_candidate() {  # $1 ft $2 maxw $3 tgt_markup $4 src $5 token_tgt $6 token
     if [ -n "$src" ]; then
         read -r _x source_h <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$src")</span>" "$maxw")"
         if [ -n "$ls" ]; then
-            read -r _x natural_s <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$ls")</span>")"
+            read -r natural_s _x <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$ls")</span>")"
         fi
         read -r _x spacer_h <<< "$(pp_pango_measure "<span font=\"Sans $spacer_pt\">&#160;</span>")"
         case "$source_h" in ''|*[!0-9]*) source_h=0 ;; esac
@@ -419,15 +408,26 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
     fi
     pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h" || true
 
-    # 6-7. Render y verificacion real del bloque antes de componer. Si el
-    # bounding box excede el area, se reduce la fuente y se repite.
+    # 6-7. Render y verificacion real del bloque antes de componer. El alto se
+    # comprueba sobre el texto envuelto a text_maxw; el ancho, sobre la medida
+    # natural de las palabras sin imponer limite de ancho (para detectar el
+    # recorte que Pango haria en el lienzo fijo). Si algo excede, se reduce la
+    # fuente y se repite hasta que entre o se alcance el minimo fisico.
     local fs="${PP_M_FS:-$PP_FONT_SOURCE_EFF}" spacer_pt="${PP_M_SPACER_PT:-2}"
-    local markup block_w=1 block_h=1 bbox_x=0 bbox_y=0 bbox guard=0 nf nf2
+    local markup block_w=1 block_h=1 bbox_x=0 bbox_y=0 bbox nf nf2
+    local nat_tw=0 nat_sw=0 _nh
     while :; do
         markup="<span font=\"Sans Bold $ft\" color=\"$color\">$tgt_markup</span>"
         if [ -n "$src" ]; then
             markup+="&#10;<span font=\"Sans $spacer_pt\">&#160;</span>"
             markup+="&#10;<span font=\"Sans $fs\" color=\"$src_color\" font_style=\"italic\">$(pp_xml_escape "$src")</span>"
+        fi
+        read -r nat_tw _nh <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$lt")</span>")"
+        case "$nat_tw" in ''|*[!0-9]*) nat_tw=0 ;; esac
+        nat_sw=0
+        if [ -n "$src" ]; then
+            read -r nat_sw _nh <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$ls")</span>")"
+            case "$nat_sw" in ''|*[!0-9]*) nat_sw=0 ;; esac
         fi
         convert -size "${text_maxw}x" -background none pango:"$markup" "$PP_DIR/bloque.png" 2>/dev/null || return 1
         bbox="$(convert "$PP_DIR/bloque.png" -format "%@" info: 2>/dev/null)"
@@ -439,14 +439,23 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
         [ "$block_w" -lt 1 ] && block_w=1
         [ "$block_h" -lt 1 ] && block_h=1
 
-        [ "$block_h" -le "$avail_h" ] && [ "$block_w" -le "$text_maxw" ] && break
-        guard=$(( guard + 1 ))
-        [ "$guard" -ge 8 ] && break
+        if [ "$block_h" -le "$avail_h" ] && [ "$block_w" -le "$text_maxw" ] && \
+           [ "$nat_tw" -le "$text_maxw" ] && [ "$nat_sw" -le "$text_maxw" ]; then
+            break
+        fi
         [ "$ft" -le 1 ] && break
 
         nf=$ft
         if [ "$block_h" -gt "$avail_h" ]; then
             nf=$(( ft * avail_h / block_h ))
+        fi
+        if [ "$nat_tw" -gt "$text_maxw" ]; then
+            nf2=$(( ft * text_maxw / nat_tw ))
+            [ "$nf2" -lt "$nf" ] && nf=$nf2
+        fi
+        if [ "$nat_sw" -gt "$text_maxw" ]; then
+            nf2=$(( ft * text_maxw / nat_sw ))
+            [ "$nf2" -lt "$nf" ] && nf=$nf2
         fi
         if [ "$block_w" -gt "$text_maxw" ]; then
             nf2=$(( ft * text_maxw / block_w ))
