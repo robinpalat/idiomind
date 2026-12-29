@@ -93,6 +93,7 @@ Its main dependencies include:
 * cURL
 * xclip
 * Python 3
+* gir1.2-ayatanaappindicator3-0.1
 * eSpeak
 * SQLite 3
 * SoX

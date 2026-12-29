@@ -545,7 +545,7 @@ function notebook_2() {
 
 	yad --multi-progress --tabnum=1 \
 	--text="$pres\n\n\n<small>$info6 </small>" \
-	--plug=$KEY --image=hourglass\
+	--plug=$KEY \
 	--align=center --borders=60 --bar="":NORM $days_to_review_porcent &
     learnt_list_feed |yad --list --tabnum=2 \
     --plug=$KEY --print-all --separator='|' \

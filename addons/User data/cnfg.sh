@@ -7,7 +7,7 @@
 #
 # ID: User data
 # NAME: User data
-# VERSION: 0.3.2
+# VERSION: 0.4.0
 # STATUS: native
 # DESCRIPTION: Imports and exports the user's Idiomind data (topics and settings).
 #

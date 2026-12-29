@@ -1,3 +1,12 @@
+idiomind (0.4.0-1) trixie; urgency=medium
+
+  * Updated application version to 0.4.0.
+  * Added gir1.2-ayatanaappindicator3-0.1 dependency for Ayatana
+    AppIndicator3 system tray support.
+  * Updated release version metadata and documentation references.
+
+ -- Robin Palatnik <robinpalat@gmail.com>  Mon, 28 Dec 2026 21:01:21 -0300
+
 idiomind (0.3.2-1) trixie; urgency=medium
 
   * Added a new version of the .idmnd topic format.
