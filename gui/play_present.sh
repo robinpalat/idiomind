@@ -183,10 +183,55 @@ pp_screen_size() {
 }
 
 pp_xml_escape() {
-    local s="$1"
-    s="${s//&/&amp;}"
-    s="${s//</&lt;}"
-    s="${s//>/&gt;}"
+    local s="${1:-}"
+    local amp=$'\x1f' lt=$'\x1e' gt=$'\x1d' quot=$'\x1c' apos=$'\x1b'
+    local c_amp='\&' c_lt='<' c_gt='>' c_quot='"' c_apos="'"
+    local e_amp='\&amp;' e_lt='\&lt;' e_gt='\&gt;' e_quot='\&quot;' e_apos='\&apos;'
+
+    # 1) Normalizar una sola vez las entidades HTML/XML conocidas. Los
+    # caracteres ya decodificados se guardan en centinelas para que no formen
+    # nuevas entidades durante esta pasada (p.ej. &amp;apos; no debe acabar
+    # como apóstrofo: representa el texto literal &apos;).
+    s="${s//&amp;/$amp}"
+    s="${s//&#38;/$amp}"
+    s="${s//&lt;/$lt}"
+    s="${s//&#60;/$lt}"
+    s="${s//&gt;/$gt}"
+    s="${s//&#62;/$gt}"
+    s="${s//&quot;/$quot}"
+    s="${s//&#34;/$quot}"
+    s="${s//&apos;/$apos}"
+    s="${s//&#39;/$apos}"
+    s="${s//&#039;/$apos}"
+    s="${s//$amp/$c_amp}"
+    s="${s//$lt/$c_lt}"
+    s="${s//$gt/$c_gt}"
+    s="${s//$quot/$c_quot}"
+    s="${s//$apos/$c_apos}"
+
+    # 2) Escapar una sola vez para Pango/XML. El '&' debe ir precedido de
+    # '\' en el reemplazo de Bash (si no, se sustituye por el texto buscado).
+    s="${s//&/$e_amp}"
+    s="${s//</$e_lt}"
+    s="${s//>/$e_gt}"
+    s="${s//\"/$e_quot}"
+    s="${s//\'/$e_apos}"
+    printf '%s' "$s"
+}
+
+# ImageMagick decodifica las entidades XML con nombre (&amp;, &lt;, ...)
+# una vez antes de entregar el texto a Pango. Para evitar doble decodificación
+# y errores de parseo, se convierten esas entidades a referencias numéricas
+# equivalentes justo antes de invocar convert pango:. Las etiquetas Pango
+# legítimas (<span ...>) no se alteran.
+pp_pango_im_markup() {
+    local s="${1:-}"
+    local r_amp='\&#38;' r_lt='\&#60;' r_gt='\&#62;' r_quot='\&#34;' r_apos='\&#39;'
+    s="${s//&amp;/$r_amp}"
+    s="${s//&lt;/$r_lt}"
+    s="${s//&gt;/$r_gt}"
+    s="${s//&quot;/$r_quot}"
+    s="${s//&apos;/$r_apos}"
     printf '%s' "$s"
 }
 
@@ -205,15 +250,17 @@ pp_target_color() {
 # Medición de texto con Pango (formato pango:), sin escribir fichero.
 # Con $2 (ancho) usa '-size ANCHOx' y Pango envuelve el texto en ese ancho.
 pp_pango_measure() {  # $1 markup [$2 ancho]
+    local im_markup
+    im_markup="$(pp_pango_im_markup "$1")"
     if [ -n "${2:-}" ]; then
-        convert -size "$2x" -background none pango:"$1" -format "%w %h" info: 2>/dev/null
+        convert -size "$2x" -background none pango:"$im_markup" -format "%w %h" info: 2>/dev/null
     else
-        convert -background none pango:"$1" -format "%w %h" info: 2>/dev/null
+        convert -background none pango:"$im_markup" -format "%w %h" info: 2>/dev/null
     fi
 }
 
-# Token mas largo por numero de caracteres: evita que Pango recorte una
-# palabra sin espacios que no pueda envolver.
+# Token mas largo por numero de caracteres (se conserva por compatibilidad;
+# el ajuste tipográfico ya no lo usa para validar anchos).
 pp_longest_token() {
     local s="$1" word max=""
     for word in $s; do
@@ -222,9 +269,34 @@ pp_longest_token() {
     printf '%s' "$max"
 }
 
+# Mide TODAS las palabras de un texto sin imponer ancho máximo. Cada palabra
+# se coloca en su propia línea de un mismo layout Pango (sin wrap); el ancho
+# resultante es el de la palabra más ancha en píxeles reales, con el estilo
+# definitivo (negrita/cursiva). $2 = descripción de fuente; $3 = estilo.
+pp_max_token_width() {  # $1 texto $2 font-description [$3 font_style]
+    local text="${1:-}" font="${2:-}" style="${3:-}"
+    local escaped word markup="" w=0 opener
+    local -a words=()
+    [ -n "$text" ] || { printf '0'; return 0; }
+    IFS=$' \t\r\n' read -ra words <<< "$text"
+    for word in "${words[@]}"; do
+        [ -n "$word" ] || continue
+        escaped="$(pp_xml_escape "$word")"
+        [ -n "$markup" ] && markup+="&#10;"
+        markup+="$escaped"
+    done
+    [ -n "$markup" ] || { printf '0'; return 0; }
+    opener="<span font=\"$font\""
+    [ -n "$style" ] && opener+=" font_style=\"$style\""
+    opener+=">"
+    read -r w _ <<< "$(pp_pango_measure "${opener}${markup}</span>")"
+    case "$w" in ''|*[!0-9]*) w=0 ;; esac
+    printf '%s' "$w"
+}
+
 # Prueba si una fuente cabe en el area. Deja el resultado en PP_M_*.
-pp_fit_candidate() {  # $1 ft $2 maxw $3 tgt_markup $4 src $5 token_tgt $6 token_src $7 avail_h
-    local ft="$1" maxw="$2" tgt_markup="$3" src="$4" lt="$5" ls="$6" avail_h="$7"
+pp_fit_candidate() {  # $1 ft $2 maxw $3 tgt_markup $4 src $5 tgt_texto $6 (legacy) $7 avail_h
+    local ft="$1" maxw="$2" tgt_markup="$3" src="$4" tgt_text="${5:-}" _legacy_ls="${6:-}" avail_h="$7"
     local fs spacer_pt spacer_h=0 target_h=0 source_h=0 natural_t=0 natural_s=0 _x
     [ "$ft" -lt 1 ] && return 1
 
@@ -235,16 +307,16 @@ pp_fit_candidate() {  # $1 ft $2 maxw $3 tgt_markup $4 src $5 token_tgt $6 token
     [ "$spacer_pt" -gt 8 ] && spacer_pt=8
 
     read -r _x target_h <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$tgt_markup</span>" "$maxw")"
-    read -r natural_t _x <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$lt")</span>")"
+    # Ancho real de TODAS las palabras de TARGET (no de un solo token).
+    natural_t="$(pp_max_token_width "$tgt_text" "Sans Bold $ft")"
     case "$target_h" in ''|*[!0-9]*) target_h=0 ;; esac
     case "$natural_t" in ''|*[!0-9]*) natural_t=0 ;; esac
     [ "$target_h" -lt 0 ] && target_h=0
 
     if [ -n "$src" ]; then
         read -r _x source_h <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$src")</span>" "$maxw")"
-        if [ -n "$ls" ]; then
-            read -r natural_s _x <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$ls")</span>")"
-        fi
+        # Ancho real de TODAS las palabras de SOURCE en cursiva.
+        natural_s="$(pp_max_token_width "$src" "Sans $fs" "italic")"
         read -r _x spacer_h <<< "$(pp_pango_measure "<span font=\"Sans $spacer_pt\">&#160;</span>")"
         case "$source_h" in ''|*[!0-9]*) source_h=0 ;; esac
         case "$spacer_h" in ''|*[!0-9]*) spacer_h=0 ;; esac
@@ -314,18 +386,27 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
     [ "$w" -lt 1 ] && w=1920
     [ "$h" -lt 1 ] && h=1080
 
-    # 1-2. Area util de presentacion. Los margenes nunca consumen la pantalla.
+    # 1-2. Area util de presentacion. El contenedor YAD fullscreen desplaza
+    # la imagen ~+5 px en X y ~+4 px en Y y recorta ~5 px del borde derecho
+    # y ~44 px de la zona inferior (medido sobre yad --list/GTK). Se reserva
+    # ese marco en el área visible, manteniendo el lienzo final WxH intacto.
+    local yad_view_w=$(( w - 5 ))
+    local yad_view_h=$(( h - 48 ))   # 4 px de desplazamiento + 44 px de recorte
+    [ "$yad_view_w" -lt 1 ] && yad_view_w=1
+    [ "$yad_view_h" -lt 1 ] && yad_view_h=1
+
+    # Los margenes nunca consumen la pantalla.
     local margin=$(( w * PP_MARGIN_PCT / 100 ))
     [ "$margin" -lt 0 ] && margin=0
-    [ "$margin" -ge "$w" ] && margin=$(( (w - 1) / 2 ))
-    local avail_w=$(( w - 2 * margin ))
+    [ "$margin" -ge "$yad_view_w" ] && margin=$(( (yad_view_w - 1) / 2 ))
+    local avail_w=$(( yad_view_w - 2 * margin ))
     [ "$avail_w" -lt 1 ] && avail_w=1
 
     local vpad=$PP_CANVAS_VPAD
     case "$vpad" in ''|*[!0-9]*) vpad=24 ;; esac
     [ "$vpad" -lt 0 ] && vpad=0
-    [ "$vpad" -ge "$h" ] && vpad=$(( (h - 1) / 2 ))
-    local avail_h=$(( h - 2 * vpad ))
+    [ "$vpad" -ge "$yad_view_h" ] && vpad=$(( (yad_view_h - 1) / 2 ))
+    local avail_h=$(( yad_view_h - 2 * vpad ))
     [ "$avail_h" -lt 1 ] && avail_h=1
 
     local gap=$PP_GAP_TEXT_IMG
@@ -386,13 +467,11 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
     case "$ceil" in ''|*[!0-9]*|0) ceil=$PP_FONT_TARGET_EFF ;; esac
     [ "$ceil" -lt "$fmin" ] && ceil="$fmin"
 
-    local lt ls ft best
-    lt="$(pp_longest_token "$tgt")"
-    ls="$(pp_longest_token "$src")"
+    local ft best
     local lo=$fmin hi=$ceil best=$fmin mid
     while [ "$lo" -le "$hi" ]; do
         mid=$(( (lo + hi) / 2 ))
-        if pp_fit_candidate "$mid" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h"; then
+        if pp_fit_candidate "$mid" "$text_maxw" "$tgt_markup" "$src" "$tgt" "" "$avail_h"; then
             best=$mid
             lo=$(( mid + 1 ))
         else
@@ -400,36 +479,37 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
         fi
     done
     ft=$best
-    if ! pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h"; then
+    if ! pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$tgt" "" "$avail_h"; then
         while [ "$ft" -gt 1 ]; do
             ft=$(( ft - 1 ))
-            pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h" && break
+            pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$tgt" "" "$avail_h" && break
         done
     fi
-    pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h" || true
+    pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$tgt" "" "$avail_h" || true
 
-    # 6-7. Render y verificacion real del bloque antes de componer. El alto se
-    # comprueba sobre el texto envuelto a text_maxw; el ancho, sobre la medida
-    # natural de las palabras sin imponer limite de ancho (para detectar el
-    # recorte que Pango haria en el lienzo fijo). Si algo excede, se reduce la
-    # fuente y se repite hasta que entre o se alcance el minimo fisico.
+    # 6-7. Render y verificacion real del bloque antes de componer. El alto
+    # se comprueba sobre el texto envuelto; el ancho se valida con la medida
+    # natural de TODAS las palabras con su estilo real (sin limite de ancho)
+    # y se comprueba ademas que la tinta no toque el borde derecho del layout
+    # (recorte de Pango). Si algo excede, se reduce la fuente y se repite.
     local fs="${PP_M_FS:-$PP_FONT_SOURCE_EFF}" spacer_pt="${PP_M_SPACER_PT:-2}"
-    local markup block_w=1 block_h=1 bbox_x=0 bbox_y=0 bbox nf nf2
-    local nat_tw=0 nat_sw=0 _nh
+    local markup im_markup block_w=1 block_h=1 bbox_x=0 bbox_y=0 bbox nf nf2
+    local nat_tw=0 nat_sw=0 edge_alpha=0 edge_ink=0
     while :; do
         markup="<span font=\"Sans Bold $ft\" color=\"$color\">$tgt_markup</span>"
         if [ -n "$src" ]; then
             markup+="&#10;<span font=\"Sans $spacer_pt\">&#160;</span>"
             markup+="&#10;<span font=\"Sans $fs\" color=\"$src_color\" font_style=\"italic\">$(pp_xml_escape "$src")</span>"
         fi
-        read -r nat_tw _nh <<< "$(pp_pango_measure "<span font=\"Sans Bold $ft\">$(pp_xml_escape "$lt")</span>")"
+        nat_tw="$(pp_max_token_width "$tgt" "Sans Bold $ft")"
         case "$nat_tw" in ''|*[!0-9]*) nat_tw=0 ;; esac
         nat_sw=0
         if [ -n "$src" ]; then
-            read -r nat_sw _nh <<< "$(pp_pango_measure "<span font=\"Sans $fs\" font_style=\"italic\">$(pp_xml_escape "$ls")</span>")"
+            nat_sw="$(pp_max_token_width "$src" "Sans $fs" "italic")"
             case "$nat_sw" in ''|*[!0-9]*) nat_sw=0 ;; esac
         fi
-        convert -size "${text_maxw}x" -background none pango:"$markup" "$PP_DIR/bloque.png" 2>/dev/null || return 1
+        im_markup="$(pp_pango_im_markup "$markup")"
+        convert -size "${text_maxw}x" -background none pango:"$im_markup" "$PP_DIR/bloque.png" 2>/dev/null || return 1
         bbox="$(convert "$PP_DIR/bloque.png" -format "%@" info: 2>/dev/null)"
         read -r block_w block_h bbox_x bbox_y <<< "$(awk -F'[x+]' '{print $1" "$2" "$3" "$4}' <<< "$bbox")"
         case "$block_w" in ''|*[!0-9]*) block_w=1 ;; esac
@@ -438,9 +518,13 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
         case "$bbox_y" in ''|*[!0-9]*) bbox_y=0 ;; esac
         [ "$block_w" -lt 1 ] && block_w=1
         [ "$block_h" -lt 1 ] && block_h=1
+        edge_alpha="$(convert "$PP_DIR/bloque.png" -gravity East -crop 1x+0+0 -format "%[fx:maxima.a]" info: 2>/dev/null)"
+        edge_ink=0
+        case "$edge_alpha" in ''|0|0.0|0.00|0.000|0.0000) edge_ink=0 ;; *) edge_ink=1 ;; esac
 
-        if [ "$block_h" -le "$avail_h" ] && [ "$block_w" -le "$text_maxw" ] && \
-           [ "$nat_tw" -le "$text_maxw" ] && [ "$nat_sw" -le "$text_maxw" ]; then
+        if [ "$block_h" -le "$avail_h" ] && \
+           [ "$nat_tw" -le "$text_maxw" ] && [ "$nat_sw" -le "$text_maxw" ] && \
+           [ "$edge_ink" -eq 0 ]; then
             break
         fi
         [ "$ft" -le 1 ] && break
@@ -457,15 +541,11 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
             nf2=$(( ft * text_maxw / nat_sw ))
             [ "$nf2" -lt "$nf" ] && nf=$nf2
         fi
-        if [ "$block_w" -gt "$text_maxw" ]; then
-            nf2=$(( ft * text_maxw / block_w ))
-            [ "$nf2" -lt "$nf" ] && nf=$nf2
-        fi
         [ "$nf" -ge "$ft" ] && nf=$(( ft - 1 ))
         [ "$nf" -lt 1 ] && nf=1
         [ "$nf" -eq "$ft" ] && break
         ft=$nf
-        pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$lt" "$ls" "$avail_h" || true
+        pp_fit_candidate "$ft" "$text_maxw" "$tgt_markup" "$src" "$tgt" "" "$avail_h" || true
         fs="${PP_M_FS:-$fs}"
         spacer_pt="${PP_M_SPACER_PT:-$spacer_pt}"
     done
@@ -476,17 +556,17 @@ pp_compose() {  # $1 target $2 source $3 color $4 imagen(o "") $5 salida [$6 col
     [ "$img_w" -gt 0 ] && group_w=$(( img_w + gap + block_w ))
     [ "$group_h" -lt "$img_h" ] && group_h=$img_h
 
-    local group_x=$(( (w - group_w) / 2 ))
-    local group_y=$(( (h - group_h) / 2 ))
+    local group_x=$(( (yad_view_w - group_w) / 2 ))
+    local group_y=$(( (yad_view_h - group_h) / 2 ))
     [ "$group_x" -lt 0 ] && group_x=0
     [ "$group_y" -lt 0 ] && group_y=0
-    if [ "$group_w" -le "$w" ]; then
-        [ "$group_x" -gt $(( w - group_w )) ] && group_x=$(( w - group_w ))
+    if [ "$group_w" -le "$yad_view_w" ]; then
+        [ "$group_x" -gt $(( yad_view_w - group_w )) ] && group_x=$(( yad_view_w - group_w ))
     else
         group_x=0
     fi
-    if [ "$group_h" -le "$h" ]; then
-        [ "$group_y" -gt $(( h - group_h )) ] && group_y=$(( h - group_h ))
+    if [ "$group_h" -le "$yad_view_h" ]; then
+        [ "$group_y" -gt $(( yad_view_h - group_h )) ] && group_y=$(( yad_view_h - group_h ))
     else
         group_y=0
     fi

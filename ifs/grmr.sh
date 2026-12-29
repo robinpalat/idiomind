@@ -253,13 +253,26 @@ grmr_legacy_hex() {
 
 grmr_unescape() {
     local s="${1:-}"
-    s="${s//&amp;/\&}"
-    s="${s//&lt;/<}"
-    s="${s//&gt;/>}"
-    s="${s//&quot;/\"}"
-    s="${s//&#39;/\'}"
-    s="${s//&#039;/\'}"
-    s="${s//&apos;/\'}"
+    local amp=$'\x1f' lt=$'\x1e' gt=$'\x1d' quot=$'\x1c' apos=$'\x1b'
+    local c_amp='\&' c_lt='<' c_gt='>' c_quot='"' c_apos="'"
+    # Una sola pasada: los caracteres ya decodificados se guardan en
+    # centinelas para que no formen nuevas entidades (p.ej. &amp;apos;).
+    s="${s//&amp;/$amp}"
+    s="${s//&#38;/$amp}"
+    s="${s//&lt;/$lt}"
+    s="${s//&#60;/$lt}"
+    s="${s//&gt;/$gt}"
+    s="${s//&#62;/$gt}"
+    s="${s//&quot;/$quot}"
+    s="${s//&#34;/$quot}"
+    s="${s//&apos;/$apos}"
+    s="${s//&#39;/$apos}"
+    s="${s//&#039;/$apos}"
+    s="${s//$amp/$c_amp}"
+    s="${s//$lt/$c_lt}"
+    s="${s//$gt/$c_gt}"
+    s="${s//$quot/$c_quot}"
+    s="${s//$apos/$c_apos}"
     printf '%s' "$s"
 }
 
@@ -354,11 +367,14 @@ grmr_hex_ansi() {
 
 grmr_pango_escape() {
     local s="${1:-}"
-    s="${s//&/&amp;}"
-    s="${s//</&lt;}"
-    s="${s//>/&gt;}"
-    s="${s//\"/&quot;}"
-    s="${s//\'/&apos;}"
+    # En las sustituciones de Bash, '&' en el reemplazo significa "texto
+    # encontrado"; hay que escaparlo con '\' para que quede literal.
+    local e_amp='\&amp;' e_lt='\&lt;' e_gt='\&gt;' e_quot='\&quot;' e_apos='\&apos;'
+    s="${s//&/$e_amp}"
+    s="${s//</$e_lt}"
+    s="${s//>/$e_gt}"
+    s="${s//\"/$e_quot}"
+    s="${s//\'/$e_apos}"
     printf '%s' "$s"
 }
 
@@ -391,7 +407,14 @@ grmr_render_pango() {
     local trgt="${1:-}" g="${2:-}" text i tok escaped
     local -a styles=() toks=()
 
-    text="$(grmr_display_text "$trgt" "$g")"
+    case "$(grmr_detect_format "$g")" in
+        legacy)
+            text="$(grmr_display_text "$trgt" "$g")" ;;
+        *)
+            # Normalizar una sola vez las entidades del texto numérico/plano
+            # antes de aplicar el escape Pango por token.
+            text="$(grmr_unescape "$trgt")" ;;
+    esac
     mapfile -t styles < <(grmr_token_hex_styles "$text" "$g")
     read -ra toks <<< "$text"
 
